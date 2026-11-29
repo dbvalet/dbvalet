@@ -19,6 +19,7 @@ use rustls_pki_types::ServerName;
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -121,6 +122,12 @@ pub async fn start(
         deadline,
         cancel_targets: Mutex::default(),
     });
+    // The accept loop's eviction relies on no task running between its check and its abort.
+    assert_eq!(
+        Handle::current().runtime_flavor(),
+        RuntimeFlavor::CurrentThread,
+        "the proxy needs a current-thread runtime"
+    );
     let (stop, stopped) = oneshot::channel();
     let accept_loop = tokio::spawn(accept(
         listener,
@@ -159,8 +166,8 @@ async fn accept(
 ) {
     let mut connections = JoinSet::new();
     // Connections that haven't shown the token yet, oldest first. A task drops its `Arc` once
-    // the token checks out, and the runtime is single-threaded, so none passes that check
-    // between the pruning below and an abort.
+    // the token checks out, and the runtime is current-thread (checked in `start`), so none
+    // passes that check between the pruning below and an abort.
     let mut pending: VecDeque<(AbortHandle, Weak<()>)> = VecDeque::new();
     loop {
         tokio::select! {
@@ -217,17 +224,30 @@ async fn relay(
     handshake_deadline: Instant,
     unauthenticated: Arc<()>,
 ) -> io::Result<()> {
-    let logged_in =
-        tokio::time::timeout_at(handshake_deadline, log_in(client, access, unauthenticated)).await;
-    let Ok(logged_in) = logged_in else {
-        // Best effort only: a client that stalls on purpose may not be reading.
-        let _ = client.try_write(&error_response(
-            CONNECTION_FAILURE_SQLSTATE,
-            "the dbvalet proxy closed a connection that took too long to log in",
-        ));
+    let Ok(startup) = tokio::time::timeout_at(handshake_deadline, read_startup(client)).await
+    else {
+        refuse_late(client);
         return Ok(());
     };
-    let Some((mut server, unread, _cancellable, parameters)) = logged_in? else {
+    let parameters = match startup? {
+        Startup::Session(parameters) => parameters,
+        Startup::Cancel(key) => {
+            // PostgreSQL never answers a cancel request either, so a failed or late one ends
+            // quietly.
+            let _ = tokio::time::timeout_at(handshake_deadline, forward_cancel(access, &key)).await;
+            return Ok(());
+        }
+    };
+    let logged_in = tokio::time::timeout_at(
+        handshake_deadline,
+        log_in(client, access, &parameters, unauthenticated),
+    )
+    .await;
+    let Ok(logged_in) = logged_in else {
+        refuse_late(client);
+        return Ok(());
+    };
+    let Some((mut server, unread, _cancellable)) = logged_in? else {
         return Ok(());
     };
     match &access.sql_log {
@@ -249,30 +269,25 @@ async fn relay(
     Ok(())
 }
 
-/// An upstream session after `AuthenticationOk`, as [`connect_upstream`] returns it, and the
-/// client's startup parameters.
-type LoggedIn<'a> = (
-    UpstreamStream,
-    BytesMut,
-    Option<Cancellable<'a>>,
-    Vec<(String, String)>,
-);
+/// Best effort only: a client that stalls on purpose may not be reading.
+fn refuse_late(client: &TcpStream) {
+    let _ = client.try_write(&error_response(
+        CONNECTION_FAILURE_SQLSTATE,
+        "the dbvalet proxy closed a connection that took too long to log in",
+    ));
+}
 
-/// Checks the client's token and logs in upstream for it. `None` when the connection ends
-/// there: a cancel request, or a refusal the client has been sent.
+/// An upstream session through its `ReadyForQuery`, as [`connect_upstream`] returns it.
+type LoggedIn<'a> = (UpstreamStream, BytesMut, Option<Cancellable<'a>>);
+
+/// Checks the client's token and logs in upstream with its startup `parameters`. `None` when
+/// the connection ends there, with a refusal the client has been sent.
 async fn log_in<'a>(
     client: &mut TcpStream,
     access: &'a Access,
+    parameters: &[(String, String)],
     unauthenticated: Arc<()>,
 ) -> io::Result<Option<LoggedIn<'a>>> {
-    let parameters = match read_startup(client).await? {
-        Startup::Session(parameters) => parameters,
-        Startup::Cancel(key) => {
-            // PostgreSQL never answers a cancel request either, so a failed one ends quietly.
-            let _ = forward_cancel(access, &key).await;
-            return Ok(None);
-        }
-    };
     client.write_all(&AUTHENTICATION_CLEARTEXT_PASSWORD).await?;
     let password = read_password(client).await?;
     if !token_matches(&password, &access.token) {
@@ -295,7 +310,7 @@ async fn log_in<'a>(
         .await?;
         return Ok(None);
     }
-    let (server, unread, cancellable) = match connect_upstream(access, &parameters).await {
+    let (server, unread, cancellable) = match connect_upstream(access, parameters).await {
         Ok(connected) => connected,
         Err(UpstreamRefusal::ErrorResponse(error)) => {
             client.write_all(&error).await?;
@@ -308,7 +323,7 @@ async fn log_in<'a>(
     };
     client.write_all(&AUTHENTICATION_OK).await?;
     client.write_all(&unread).await?;
-    Ok(Some((server, unread, cancellable, parameters)))
+    Ok(Some((server, unread, cancellable)))
 }
 
 // Guard writes as well as the teardown timer: an already-ready socket may be
@@ -367,6 +382,8 @@ mod tests {
 
     /// Far longer than a loopback exchange takes, so only a proxy that never answers fails.
     const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Far longer than any whole test below takes, so a hang fails instead of blocking.
+    const TEST_DEADLINE: Duration = Duration::from_secs(20);
     /// Long enough for a loopback login, short enough to keep these tests quick.
     const SHORT_HANDSHAKE: Duration = Duration::from_millis(500);
     /// Far more connections than any of these tests opens.
@@ -374,6 +391,12 @@ mod tests {
     const RUN_TOKEN: &str = "run-token";
     const READY_FOR_QUERY: [u8; 6] = [b'Z', 0, 0, 0, 5, b'I'];
     const CANCEL_KEY: &[u8] = b"\0\0\x30\x39\xde\xad\xbe\xef";
+
+    async fn bounded(test: impl Future<Output = ()>) {
+        tokio::time::timeout(TEST_DEADLINE, test)
+            .await
+            .expect("the test outlived its deadline");
+    }
 
     fn access(upstream: &TcpListener) -> Access {
         Access {
@@ -612,184 +635,281 @@ mod tests {
 
     #[tokio::test]
     async fn a_startup_that_stalls_after_three_bytes_is_refused_at_the_handshake_deadline() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
-        let started = std::time::Instant::now();
-        let mut client = TcpStream::connect(proxy).await.unwrap();
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+            let started = std::time::Instant::now();
+            let mut client = TcpStream::connect(proxy).await.unwrap();
 
-        client.write_all(b"\0\0\0").await.unwrap();
-        let received = read_until_closed(&mut client).await;
+            client.write_all(b"\0\0\0").await.unwrap();
+            let received = read_until_closed(&mut client).await;
 
-        assert!(started.elapsed() >= SHORT_HANDSHAKE);
-        assert!(is_refusal(&received, "08006"), "{received:?}");
+            assert!(started.elapsed() >= SHORT_HANDSHAKE);
+            assert!(is_refusal(&received, "08006"), "{received:?}");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_cancel_request_that_stalls_mid_packet_is_refused_at_the_handshake_deadline() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
-        let started = std::time::Instant::now();
-        let mut client = TcpStream::connect(proxy).await.unwrap();
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+            let started = std::time::Instant::now();
+            let mut client = TcpStream::connect(proxy).await.unwrap();
 
-        // The length and code of a 16-byte CancelRequest, without its key.
-        client
-            .write_all(b"\0\0\0\x10\x04\xd2\x16\x2e")
-            .await
-            .unwrap();
-        let received = read_until_closed(&mut client).await;
+            // The length and code of a 16-byte CancelRequest, without its key.
+            client
+                .write_all(b"\0\0\0\x10\x04\xd2\x16\x2e")
+                .await
+                .unwrap();
+            let received = read_until_closed(&mut client).await;
 
-        assert!(started.elapsed() >= SHORT_HANDSHAKE);
-        assert!(is_refusal(&received, "08006"), "{received:?}");
+            assert!(started.elapsed() >= SHORT_HANDSHAKE);
+            assert!(is_refusal(&received, "08006"), "{received:?}");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn an_upstream_that_stalls_during_login_is_refused_at_the_handshake_deadline() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
 
-        let mut client = send_login(proxy).await;
-        let (_silent_server, _) = upstream.accept().await.unwrap();
-        let received = read_until_closed(&mut client).await;
+            let mut client = send_login(proxy).await;
+            let (_silent_server, _) = upstream.accept().await.unwrap();
+            let received = read_until_closed(&mut client).await;
 
-        let (asked_for_password, refusal) =
-            received.split_at(AUTHENTICATION_CLEARTEXT_PASSWORD.len());
-        assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
-        assert!(is_refusal(refusal, "08006"), "{received:?}");
+            let (asked_for_password, refusal) =
+                received.split_at(AUTHENTICATION_CLEARTEXT_PASSWORD.len());
+            assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+            assert!(is_refusal(refusal, "08006"), "{received:?}");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_logged_in_session_still_relays_after_the_handshake_deadline() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
-        let (mut client, mut server) = tokio::join!(send_login(proxy), accept_login(&upstream));
-        assert_eq!(read_login_reply(&mut client).await, logged_in_reply());
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+            let (mut client, mut server) = tokio::join!(send_login(proxy), accept_login(&upstream));
+            assert_eq!(read_login_reply(&mut client).await, logged_in_reply());
 
-        // Opened after the session, so once the proxy closes it the session's deadline is past.
-        let mut idle = TcpStream::connect(proxy).await.unwrap();
-        read_until_closed(&mut idle).await;
-        client.write_all(b"ping").await.unwrap();
-        let mut ping = [0; 4];
-        server.read_exact(&mut ping).await.unwrap();
-        server.write_all(b"pong").await.unwrap();
-        let mut pong = [0; 4];
-        tokio::time::timeout(LOOPBACK_TIMEOUT, client.read_exact(&mut pong))
-            .await
-            .unwrap()
-            .unwrap();
+            // Opened after the session, so once the proxy closes it the session's deadline is past.
+            let mut idle = TcpStream::connect(proxy).await.unwrap();
+            read_until_closed(&mut idle).await;
+            client.write_all(b"ping").await.unwrap();
+            let mut ping = [0; 4];
+            server.read_exact(&mut ping).await.unwrap();
+            server.write_all(b"pong").await.unwrap();
+            let mut pong = [0; 4];
+            tokio::time::timeout(LOOPBACK_TIMEOUT, client.read_exact(&mut pong))
+                .await
+                .unwrap()
+                .unwrap();
 
-        assert_eq!(&ping, b"ping");
-        assert_eq!(&pong, b"pong");
+            assert_eq!(&ping, b"ping");
+            assert_eq!(&pong, b"pong");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_full_cap_closes_the_oldest_connection_that_has_not_logged_in() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
-        let mut oldest = TcpStream::connect(proxy).await.unwrap();
-        let mut second = TcpStream::connect(proxy).await.unwrap();
-        let _third = TcpStream::connect(proxy).await.unwrap();
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
+            let mut oldest = TcpStream::connect(proxy).await.unwrap();
+            let mut second = TcpStream::connect(proxy).await.unwrap();
+            let _third = TcpStream::connect(proxy).await.unwrap();
 
-        let received = read_until_closed(&mut oldest).await;
-        let mut startup = BytesMut::new();
-        frontend::startup_message([("user", "agent")], &mut startup).unwrap();
-        second.write_all(&startup).await.unwrap();
-        let mut asked_for_password = [0; 9];
-        tokio::time::timeout(LOOPBACK_TIMEOUT, second.read_exact(&mut asked_for_password))
-            .await
-            .unwrap()
-            .unwrap();
+            let received = read_until_closed(&mut oldest).await;
+            let mut startup = BytesMut::new();
+            frontend::startup_message([("user", "agent")], &mut startup).unwrap();
+            second.write_all(&startup).await.unwrap();
+            let mut asked_for_password = [0; 9];
+            tokio::time::timeout(LOOPBACK_TIMEOUT, second.read_exact(&mut asked_for_password))
+                .await
+                .unwrap()
+                .unwrap();
 
-        assert_eq!(received, b"");
-        assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+            assert_eq!(received, b"");
+            assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_login_gets_through_while_idle_connections_fill_the_cap() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
-        let _idle = [
-            TcpStream::connect(proxy).await.unwrap(),
-            TcpStream::connect(proxy).await.unwrap(),
-        ];
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
+            let _idle = [
+                TcpStream::connect(proxy).await.unwrap(),
+                TcpStream::connect(proxy).await.unwrap(),
+            ];
 
-        let (mut client, _server) = tokio::time::timeout(LOOPBACK_TIMEOUT, async {
-            tokio::join!(send_login(proxy), accept_login(&upstream))
+            let (mut client, _server) = tokio::time::timeout(LOOPBACK_TIMEOUT, async {
+                tokio::join!(send_login(proxy), accept_login(&upstream))
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(read_login_reply(&mut client).await, logged_in_reply());
         })
-        .await
-        .unwrap();
-
-        assert_eq!(read_login_reply(&mut client).await, logged_in_reply());
+        .await;
     }
 
     #[tokio::test]
     async fn a_cancel_gets_through_while_idle_connections_fill_the_cap() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let access = access(&upstream);
-        let key = CancelKey::parse(CANCEL_KEY).unwrap();
-        let request = key.cancel_request();
-        access
-            .cancel_targets
-            .lock()
-            .unwrap()
-            .insert(key, upstream.local_addr().unwrap());
-        let (proxy, _stop) = listen(access, HANDSHAKE_TIMEOUT, 2).await;
-        let _idle = [
-            TcpStream::connect(proxy).await.unwrap(),
-            TcpStream::connect(proxy).await.unwrap(),
-        ];
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let access = access(&upstream);
+            let key = CancelKey::parse(CANCEL_KEY).unwrap();
+            let request = key.cancel_request();
+            access
+                .cancel_targets
+                .lock()
+                .unwrap()
+                .insert(key, upstream.local_addr().unwrap());
+            let (proxy, _stop) = listen(access, HANDSHAKE_TIMEOUT, 2).await;
+            let _idle = [
+                TcpStream::connect(proxy).await.unwrap(),
+                TcpStream::connect(proxy).await.unwrap(),
+            ];
 
-        let mut client = TcpStream::connect(proxy).await.unwrap();
-        client.write_all(request.expose_secret()).await.unwrap();
-        let forwarded = tokio::time::timeout(LOOPBACK_TIMEOUT, async {
-            let (mut server, _) = upstream.accept().await.unwrap();
-            let mut forwarded = vec![0; request.expose_secret().len()];
-            server.read_exact(&mut forwarded).await.unwrap();
-            forwarded
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            client.write_all(request.expose_secret()).await.unwrap();
+            let forwarded = tokio::time::timeout(LOOPBACK_TIMEOUT, async {
+                let (mut server, _) = upstream.accept().await.unwrap();
+                let mut forwarded = vec![0; request.expose_secret().len()];
+                server.read_exact(&mut forwarded).await.unwrap();
+                forwarded
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(forwarded, request.expose_secret());
         })
-        .await
-        .unwrap();
-
-        assert_eq!(forwarded, request.expose_secret());
+        .await;
     }
 
     #[tokio::test]
     async fn a_flood_of_new_connections_never_closes_a_session_past_its_token_check() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
-        let (mut relaying, mut relaying_server) =
-            tokio::join!(send_login(proxy), accept_login(&upstream));
-        assert_eq!(read_login_reply(&mut relaying).await, logged_in_reply());
-        let mut logging_in = send_login(proxy).await;
-        // The proxy dials upstream only once the token has checked out.
-        let (mut logging_in_server, _) = upstream.accept().await.unwrap();
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), HANDSHAKE_TIMEOUT, 2).await;
+            let (mut relaying, mut relaying_server) =
+                tokio::join!(send_login(proxy), accept_login(&upstream));
+            assert_eq!(read_login_reply(&mut relaying).await, logged_in_reply());
+            let mut logging_in = send_login(proxy).await;
+            // The proxy dials upstream only once the token has checked out.
+            let (mut logging_in_server, _) = upstream.accept().await.unwrap();
 
-        let mut flood = Vec::new();
-        for _ in 0..10 {
-            flood.push(TcpStream::connect(proxy).await.unwrap());
-        }
-        // With a cap of 2, the eighth is closed only once all ten have been accepted.
-        read_until_closed(&mut flood[7]).await;
-        let len = logging_in_server.read_u32().await.unwrap();
-        logging_in_server
-            .read_exact(&mut vec![0; len as usize - 4])
-            .await
-            .unwrap();
-        logging_in_server
-            .write_all(&AUTHENTICATION_OK)
-            .await
-            .unwrap();
-        logging_in_server.write_all(&READY_FOR_QUERY).await.unwrap();
-        let logged_in = tokio::time::timeout(LOOPBACK_TIMEOUT, read_login_reply(&mut logging_in))
-            .await
-            .unwrap();
-        relaying.write_all(b"ping").await.unwrap();
-        let mut ping = [0; 4];
-        tokio::time::timeout(LOOPBACK_TIMEOUT, relaying_server.read_exact(&mut ping))
-            .await
-            .unwrap()
-            .unwrap();
+            let mut flood = Vec::new();
+            for _ in 0..10 {
+                flood.push(TcpStream::connect(proxy).await.unwrap());
+            }
+            // With a cap of 2, the eighth is closed only once all ten have been accepted.
+            read_until_closed(&mut flood[7]).await;
+            let len = logging_in_server.read_u32().await.unwrap();
+            logging_in_server
+                .read_exact(&mut vec![0; len as usize - 4])
+                .await
+                .unwrap();
+            logging_in_server
+                .write_all(&AUTHENTICATION_OK)
+                .await
+                .unwrap();
+            logging_in_server.write_all(&READY_FOR_QUERY).await.unwrap();
+            let logged_in =
+                tokio::time::timeout(LOOPBACK_TIMEOUT, read_login_reply(&mut logging_in))
+                    .await
+                    .unwrap();
+            relaying.write_all(b"ping").await.unwrap();
+            let mut ping = [0; 4];
+            tokio::time::timeout(LOOPBACK_TIMEOUT, relaying_server.read_exact(&mut ping))
+                .await
+                .unwrap()
+                .unwrap();
 
-        assert_eq!(logged_in, logged_in_reply());
-        assert_eq!(&ping, b"ping");
+            assert_eq!(logged_in, logged_in_reply());
+            assert_eq!(&ping, b"ping");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_withholds_its_token_is_refused_at_the_handshake_deadline() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            let mut startup = BytesMut::new();
+            frontend::startup_message([("user", "agent")], &mut startup).unwrap();
+
+            client.write_all(&startup).await.unwrap();
+            let received = read_until_closed(&mut client).await;
+
+            let (asked_for_password, refusal) =
+                received.split_at(AUTHENTICATION_CLEARTEXT_PASSWORD.len());
+            assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+            assert!(is_refusal(refusal, "08006"), "{received:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_stalls_after_its_backend_key_is_refused_at_the_handshake_deadline() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (proxy, _stop) = listen(access(&upstream), SHORT_HANDSHAKE, NO_CAP).await;
+
+            let mut client = send_login(proxy).await;
+            let (mut server, _) = upstream.accept().await.unwrap();
+            let len = server.read_u32().await.unwrap();
+            server
+                .read_exact(&mut vec![0; len as usize - 4])
+                .await
+                .unwrap();
+            server.write_all(&AUTHENTICATION_OK).await.unwrap();
+            server
+                .write_all(b"K\0\0\0\x0c\0\0\x30\x39\xde\xad\xbe\xef")
+                .await
+                .unwrap();
+            let received = read_until_closed(&mut client).await;
+
+            let (asked_for_password, refusal) =
+                received.split_at(AUTHENTICATION_CLEARTEXT_PASSWORD.len());
+            assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+            assert!(is_refusal(refusal, "08006"), "{received:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_whose_server_never_closes_ends_quietly_at_the_handshake_deadline() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let access = access(&upstream);
+            let key = CancelKey::parse(CANCEL_KEY).unwrap();
+            let request = key.cancel_request();
+            access
+                .cancel_targets
+                .lock()
+                .unwrap()
+                .insert(key, upstream.local_addr().unwrap());
+            let (proxy, _stop) = listen(access, SHORT_HANDSHAKE, NO_CAP).await;
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+
+            client.write_all(request.expose_secret()).await.unwrap();
+            let (_silent_server, _) = upstream.accept().await.unwrap();
+            let received = read_until_closed(&mut client).await;
+
+            assert_eq!(received, b"");
+        })
+        .await;
     }
 }

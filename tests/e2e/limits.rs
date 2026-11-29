@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use secrecy::{ExposeSecret, SecretString};
+use tokio_postgres::error::SqlState;
 
 use crate::support::{
     DBVALET, printed, project_with_reader, runtime, superuser_count, sweeping, text,
+    wait_for_active_query,
 };
 
 /// Far longer than any of these runs takes, mint and teardown included.
@@ -24,6 +27,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A loopback login takes milliseconds, so this only fails a proxy that can't serve it.
 const LOGIN_WITHIN: Duration = Duration::from_secs(5);
 const TEARDOWN_WITHIN: Duration = Duration::from_secs(15);
+/// Well before the 30 s the cancelled query would sleep.
+const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 /// How long the run's CPU time is sampled while the proxy has nothing to do.
 const CPU_SAMPLE: Duration = Duration::from_secs(2);
 /// A quarter of one core over the sample, in the kernel's 100 Hz clock ticks; an accept
@@ -36,9 +41,11 @@ const MAX_IDLE_CPU_TICKS: u64 = 50;
 /// [`RUN_DEADLINE`], so a failing test never leaves it running or hangs on it.
 struct LimitedRun {
     child: Child,
-    seen: String,
     // Kept open so the run never writes to a closed pipe.
-    _stdout: BufReader<ChildStdout>,
+    stdout: BufReader<ChildStdout>,
+    port: u16,
+    login: String,
+    token: SecretString,
     _watchdog: mpsc::Sender<()>,
 }
 
@@ -67,29 +74,35 @@ impl LimitedRun {
                 let _ = signal::killpg(group, Signal::SIGKILL);
             }
         });
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        // Owned from here on, so a failed start is killed and reaped too.
+        let mut run = Self {
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            port: 0,
+            login: String::new(),
+            token: SecretString::from(""),
+            _watchdog: watchdog,
+        };
+        // Holds the token, so it's never printed.
         let mut seen = String::new();
         while !seen.ends_with("READY\n") {
-            assert_ne!(stdout.read_line(&mut seen).unwrap(), 0, "stdout: {seen}");
+            let read = run.stdout.read_line(&mut seen).unwrap();
+            assert_ne!(read, 0, "the child exited before it was ready");
         }
-        Self {
-            child,
-            seen,
-            _stdout: stdout,
-            _watchdog: watchdog,
-        }
+        run.port = printed(&seen, "port").parse().unwrap();
+        run.login = printed(&seen, "login").to_owned();
+        run.token = SecretString::from(printed(&seen, "token"));
+        run
     }
 
-    fn port(&self) -> u16 {
-        printed(&self.seen, "port").parse().unwrap()
-    }
-
-    fn token(&self) -> &str {
-        printed(&self.seen, "token")
-    }
-
-    fn login(&self) -> &str {
-        printed(&self.seen, "login")
+    fn config(&self) -> tokio_postgres::Config {
+        tokio_postgres::Config::new()
+            .host("127.0.0.1")
+            .port(self.port)
+            .user(&self.login)
+            .password(self.token.expose_secret())
+            .dbname("postgres")
+            .clone()
     }
 
     /// `sh` execs `dbvalet`, so the child's pid is the run's.
@@ -151,14 +164,7 @@ impl Drop for LimitedRun {
 fn select_42_through(run: &LimitedRun) -> Result<String, String> {
     runtime().block_on(async {
         let login = async {
-            let (client, connection) = tokio_postgres::Config::new()
-                .host("127.0.0.1")
-                .port(run.port())
-                .user(run.login())
-                .password(run.token())
-                .dbname("postgres")
-                .connect(tokio_postgres::NoTls)
-                .await?;
+            let (client, connection) = run.config().connect(tokio_postgres::NoTls).await?;
             tokio::spawn(connection);
             let row = client.query_one("SELECT 42::text", &[]).await?;
             Ok::<String, tokio_postgres::Error>(row.get(0))
@@ -172,7 +178,7 @@ fn select_42_through(run: &LimitedRun) -> Result<String, String> {
 
 fn idle_connections(run: &LimitedRun, count: usize) -> Vec<TcpStream> {
     (0..count)
-        .map(|_| TcpStream::connect(("127.0.0.1", run.port())).unwrap())
+        .map(|_| TcpStream::connect(("127.0.0.1", run.port)).unwrap())
         .collect()
 }
 
@@ -205,9 +211,10 @@ fn a_login_gets_through_1100_idle_connections_while_the_proxy_stays_idle() {
     let dir = project_with_reader("e2e-limits-idle-flood");
     let _sweeping = sweeping();
     let run = LimitedRun::start(&dir, 1024);
-    let login = run.login().to_owned();
+    let login = run.login.clone();
 
-    let idle = idle_connections(&run, 1100);
+    // Held through teardown, so the run ends with the cap full.
+    let _idle = idle_connections(&run, 1100);
     let busy_ticks = cpu_ticks_over_sample(&run);
     let started = Instant::now();
     let answer = select_42_through(&run);
@@ -218,7 +225,6 @@ fn a_login_gets_through_1100_idle_connections_while_the_proxy_stays_idle() {
         "login took {login_took:?}: a flood needs over {:.0} connections/s to evict it",
         100.0 / login_took.as_secs_f64()
     );
-    drop(idle);
     let output = run.finish();
 
     assert!(busy_ticks < MAX_IDLE_CPU_TICKS, "{busy_ticks} ticks");
@@ -254,7 +260,7 @@ fn a_run_whose_proxy_is_out_of_descriptors_still_drops_its_login() {
     let dir = project_with_reader("e2e-limits-teardown");
     let _sweeping = sweeping();
     let run = LimitedRun::start(&dir, 64);
-    let login = run.login().to_owned();
+    let login = run.login.clone();
 
     let _idle = idle_connections(&run, 80);
     wait_for_descriptors(&run, 64);
@@ -271,7 +277,7 @@ fn a_startup_that_stalls_after_three_bytes_is_refused_at_the_handshake_deadline(
     let dir = project_with_reader("e2e-limits-stall");
     let _sweeping = sweeping();
     let run = LimitedRun::start(&dir, 1024);
-    let mut stalled = TcpStream::connect(("127.0.0.1", run.port())).unwrap();
+    let mut stalled = TcpStream::connect(("127.0.0.1", run.port)).unwrap();
     stalled
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT * 2))
         .unwrap();
@@ -298,13 +304,7 @@ fn a_long_query_and_an_idle_session_both_outlive_the_handshake_deadline() {
     let dir = project_with_reader("e2e-limits-long-query");
     let _sweeping = sweeping();
     let run = LimitedRun::start(&dir, 1024);
-    let config = tokio_postgres::Config::new()
-        .host("127.0.0.1")
-        .port(run.port())
-        .user(run.login())
-        .password(run.token())
-        .dbname("postgres")
-        .clone();
+    let config = run.config();
 
     let (slept, answer) = runtime().block_on(async {
         tokio::time::timeout(RUN_DEADLINE, async {
@@ -327,5 +327,46 @@ fn a_long_query_and_an_idle_session_both_outlive_the_handshake_deadline() {
 
     assert!(slept.is_ok(), "{slept:?}");
     assert_eq!(answer.unwrap(), "42");
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_cancel_stops_a_running_query_while_idle_connections_fill_the_cap() {
+    let dir = project_with_reader("e2e-limits-cancel");
+    let _sweeping = sweeping();
+    let run = LimitedRun::start(&dir, 1024);
+    let config = run.config();
+    let (cancel_token, cancel) = mpsc::channel();
+    let query = thread::spawn(move || {
+        runtime().block_on(async {
+            let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            cancel_token.send(client.cancel_token()).unwrap();
+            client
+                .simple_query("SELECT pg_sleep(30)")
+                .await
+                .map(|_| ())
+                .map_err(|err| err.code().cloned())
+        })
+    });
+    let cancel = cancel.recv_timeout(LOGIN_WITHIN).unwrap();
+    wait_for_active_query(&run.login);
+
+    // More than the cap of 100, so the cancel has to evict one to get in.
+    let _idle = idle_connections(&run, 150);
+    let cancelled_at = Instant::now();
+    let sent = runtime().block_on(async {
+        tokio::time::timeout(LOGIN_WITHIN, cancel.cancel_query(tokio_postgres::NoTls)).await
+    });
+    let (finished, finish) = mpsc::channel();
+    thread::spawn(move || finished.send(query.join().unwrap()));
+    let answer = finish.recv_timeout(CANCEL_WITHIN).unwrap();
+    let cancelled_after = cancelled_at.elapsed();
+    let output = run.finish();
+
+    assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
+    assert_eq!(answer, Err(Some(SqlState::QUERY_CANCELED)));
+    assert!(cancelled_after < CANCEL_WITHIN, "took {cancelled_after:?}");
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }

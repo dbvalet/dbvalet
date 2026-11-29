@@ -59,7 +59,7 @@ pub(super) type UpstreamStream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
 
 /// Starts an upstream session as the temporary login with the client's parameters, except
 /// `user` and `database`. Returns it after `AuthenticationOk`, with the bytes read past it
-/// up to its `BackendKeyData`, and keeps it cancellable while the third value lives. Refuses
+/// through its `ReadyForQuery`, and keeps it cancellable while the third value lives. Refuses
 /// a session whose cancel key another live session holds, before the client sees that key.
 pub(super) async fn connect_upstream<'a>(
     access: &'a Access,
@@ -207,14 +207,16 @@ fn register_cancel_target(
     }
 }
 
-/// Reads on until the session's `BackendKeyData` and returns its key, leaving every byte in
-/// `unread` for the client. `None` when the startup ends without a usable one, or doesn't
-/// send it within [`MAX_BACKEND_KEY_SCAN_LEN`].
+/// Reads on to the end of the session's startup, its `ReadyForQuery` or `ErrorResponse`, so
+/// the handshake deadline covers all of it, and returns the key of its `BackendKeyData`.
+/// Every byte stays in `unread` for the client. The key is `None` when the startup sends no
+/// usable one before it ends, closes, or reaches [`MAX_BACKEND_KEY_SCAN_LEN`].
 async fn read_backend_key(
     server: &mut UpstreamStream,
     unread: &mut BytesMut,
 ) -> Result<Option<CancelKey>, UpstreamRefusal> {
     let mut scanned = 0;
+    let mut key = None;
     loop {
         while let Some(header) = backend::Header::parse(&unread[scanned..]).map_err(failed)? {
             let frame_len = 1 + header.len() as usize;
@@ -222,18 +224,19 @@ async fn read_backend_key(
                 break;
             }
             match header.tag() {
-                BACKEND_KEY_DATA_TAG => {
+                BACKEND_KEY_DATA_TAG if key.is_none() => {
                     let body = &unread[scanned + BACKEND_HEADER_LEN..scanned + frame_len];
-                    return Ok(CancelKey::parse(body).ok());
+                    key = CancelKey::parse(body).ok();
                 }
-                READY_FOR_QUERY_TAG | ERROR_RESPONSE_TAG => return Ok(None),
-                _ => scanned += frame_len,
+                READY_FOR_QUERY_TAG | ERROR_RESPONSE_TAG => return Ok(key),
+                _ => {}
             }
+            scanned += frame_len;
         }
         if unread.len() >= MAX_BACKEND_KEY_SCAN_LEN
             || server.read_buf(unread).await.map_err(failed)? == 0
         {
-            return Ok(None);
+            return Ok(key);
         }
     }
 }
@@ -490,9 +493,11 @@ mod tests {
         (Either::Left(proxy_end), server)
     }
 
+    /// Scans `unread` and then `from_server`, after which the server closes.
     async fn scan(unread: &mut BytesMut, from_server: &[u8]) -> Option<CancelKey> {
         let (mut proxy_end, mut server) = loopback_pair().await;
         server.write_all(from_server).await.unwrap();
+        drop(server);
         tokio::time::timeout(LOOPBACK_TIMEOUT, read_backend_key(&mut proxy_end, unread))
             .await
             .unwrap()
