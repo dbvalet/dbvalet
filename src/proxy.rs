@@ -54,8 +54,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// PostgreSQL's default `max_connections`, so no real client logs in more at once, and well
 /// under macOS's default limit of 256 descriptors.
 const MAX_PENDING_HANDSHAKES: usize = 100;
-/// A descriptor frees only when a connection closes, so retrying sooner only burns CPU.
+/// With no handshake left to close, a descriptor frees only when a session ends, so retrying
+/// sooner only burns CPU.
 const DESCRIPTORS_EXHAUSTED_PAUSE: Duration = Duration::from_millis(100);
+/// An aborted idle handshake is dropped on the runtime's next turn, so needing more yields
+/// than this means it's busy, and the accept loop pauses instead of waiting on it.
+const MAX_EVICTION_YIELDS: usize = 8;
 /// Any other accept error belongs to one connection, so the next accept likely succeeds.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(10);
 
@@ -182,10 +186,8 @@ async fn accept(
                     let handshake_deadline = Instant::now() + handshake_timeout;
                     pending.retain(|(_, unauthenticated)| unauthenticated.strong_count() > 0);
                     // The oldest handshake goes, so idle sockets can't lock out a real login.
-                    if pending.len() >= max_pending_handshakes
-                        && let Some((oldest, _)) = pending.pop_front()
-                    {
-                        oldest.abort();
+                    if pending.len() >= max_pending_handshakes {
+                        evict_oldest(&mut pending);
                     }
                     let unauthenticated = Arc::new(());
                     let marker = Arc::downgrade(&unauthenticated);
@@ -197,7 +199,25 @@ async fn accept(
                     ));
                     pending.push_back((task, marker));
                 }
-                Err(err) => tokio::time::sleep(accept_error_pause(&err)).await,
+                Err(err) => {
+                    if out_of_descriptors(&err)
+                        && let Some(evicted) = evict_oldest(&mut pending)
+                    {
+                        // An aborted task frees its descriptor only once the runtime drops
+                        // it, so the next accept waits for that: one shortage, one eviction.
+                        for _ in 0..MAX_EVICTION_YIELDS {
+                            if evicted.is_finished() {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        if !evicted.is_finished() {
+                            tokio::time::sleep(DESCRIPTORS_EXHAUSTED_PAUSE).await;
+                        }
+                    } else {
+                        tokio::time::sleep(accept_error_pause(&err)).await;
+                    }
+                }
             },
             Some(_) = connections.join_next() => {}
         }
@@ -205,11 +225,27 @@ async fn accept(
     connections.shutdown().await;
 }
 
-fn accept_error_pause(err: &io::Error) -> Duration {
+/// Closes the oldest connection that hasn't shown the token yet, if there is one.
+fn evict_oldest(pending: &mut VecDeque<(AbortHandle, Weak<()>)>) -> Option<AbortHandle> {
+    pending.retain(|(_, unauthenticated)| unauthenticated.strong_count() > 0);
+    let (oldest, _) = pending.pop_front()?;
+    oldest.abort();
+    Some(oldest)
+}
+
+fn out_of_descriptors(err: &io::Error) -> bool {
     // `io::ErrorKind::TooManyOpenFiles` is unstable (`io_error_too_many_open_files`).
-    match err.raw_os_error().map(Errno::from_raw) {
-        Some(Errno::EMFILE | Errno::ENFILE) => DESCRIPTORS_EXHAUSTED_PAUSE,
-        _ => ACCEPT_ERROR_PAUSE,
+    matches!(
+        err.raw_os_error().map(Errno::from_raw),
+        Some(Errno::EMFILE | Errno::ENFILE)
+    )
+}
+
+fn accept_error_pause(err: &io::Error) -> Duration {
+    if out_of_descriptors(err) {
+        DESCRIPTORS_EXHAUSTED_PAUSE
+    } else {
+        ACCEPT_ERROR_PAUSE
     }
 }
 

@@ -6,6 +6,8 @@ use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +29,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A loopback login takes milliseconds, so this only fails a proxy that can't serve it.
 const LOGIN_WITHIN: Duration = Duration::from_secs(5);
 const TEARDOWN_WITHIN: Duration = Duration::from_secs(15);
+/// 20 connections a second, far below the rate that could evict a real login.
+const FLOOD_INTERVAL: Duration = Duration::from_millis(50);
+/// A soft limit that 20 sessions and fewer than 100 idle sockets exhaust, so the cap of 100
+/// never acts and only running out of descriptors can.
+const SESSIONS_LEAVE_ROOM_LIMIT: u32 = 96;
+const HELD_SESSIONS: usize = 20;
 /// Well before the 30 s the cancelled query would sleep.
 const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 /// How long the run's CPU time is sampled while the proxy has nothing to do.
@@ -171,7 +179,10 @@ fn select_42_through(run: &LimitedRun) -> Result<String, String> {
             Ok::<String, tokio_postgres::Error>(row.get(0))
         };
         match tokio::time::timeout(LOGIN_WITHIN, login).await {
-            Ok(answer) => answer.map_err(|err| err.to_string()),
+            Ok(answer) => answer.map_err(|err| match err.as_db_error() {
+                Some(refusal) => format!("{err}: {}", refusal.message()),
+                None => err.to_string(),
+            }),
             Err(_) => Err(format!("no answer within {LOGIN_WITHIN:?}")),
         }
     })
@@ -181,6 +192,78 @@ fn idle_connections(run: &LimitedRun, count: usize) -> Vec<TcpStream> {
     (0..count)
         .map(|_| TcpStream::connect(("127.0.0.1", run.port)).unwrap())
         .collect()
+}
+
+/// Holds `count` logged-in sessions through the proxy, like an agent's connection pool.
+fn hold_sessions(
+    rt: &tokio::runtime::Runtime,
+    run: &LimitedRun,
+    count: usize,
+) -> Vec<tokio_postgres::Client> {
+    let config = run.config();
+    rt.block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..count {
+            let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            held.push(client);
+        }
+        held
+    })
+}
+
+/// Opens idle connections one at a time until the proxy has to close one to accept the
+/// next, which shows its descriptor table is full.
+fn fill_descriptors(run: &LimitedRun) -> Vec<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut idle = Vec::new();
+    while closed_count(&idle) == 0 {
+        let before = run.open_descriptors();
+        idle.push(TcpStream::connect(("127.0.0.1", run.port)).unwrap());
+        while run.open_descriptors() == before && closed_count(&idle) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the proxy neither accepted nor evicted"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    idle
+}
+
+/// How many of `sockets` the proxy closed without a word.
+fn closed_count(sockets: &[TcpStream]) -> usize {
+    sockets
+        .iter()
+        .filter(|socket| {
+            socket.set_nonblocking(true).unwrap();
+            let mut reader: &TcpStream = socket;
+            matches!(reader.read(&mut [0; 1]), Ok(0))
+        })
+        .count()
+}
+
+/// Opens and holds one idle connection every [`FLOOD_INTERVAL`] until `stop` is set, and
+/// keeps `evicted` at how many of them the proxy has closed.
+fn slow_flood(
+    port: u16,
+    stop: Arc<AtomicBool>,
+    evicted: Arc<AtomicUsize>,
+) -> thread::JoinHandle<usize> {
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(socket) =
+                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
+            {
+                held.push(socket);
+            }
+            evicted.store(closed_count(&held), Ordering::Relaxed);
+            // The flood's pace, which is the point of it, not a wait.
+            thread::sleep(FLOOD_INTERVAL);
+        }
+        held.len()
+    })
 }
 
 fn cpu_ticks_over_sample(run: &LimitedRun) -> u64 {
@@ -369,5 +452,85 @@ fn a_cancel_stops_a_running_query_while_idle_connections_fill_the_cap() {
     assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
     assert_eq!(answer, Err(Some(SqlState::QUERY_CANCELED)));
     assert!(cancelled_after < CANCEL_WITHIN, "took {cancelled_after:?}");
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_login_gets_through_idle_connections_that_take_the_descriptors_sessions_leave() {
+    let dir = project_with_reader("e2e-limits-sessions-idle");
+    let _sweeping = sweeping();
+    let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
+    let rt = runtime();
+    let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
+
+    let mut idle = fill_descriptors(&run);
+    // Queued in the listen backlog behind the full descriptor table.
+    idle.extend(idle_connections(&run, 5));
+    let answer = select_42_through(&run);
+    let closed = closed_count(&idle);
+    let output = run.finish();
+
+    assert_eq!(answer.as_deref(), Ok("42"));
+    // The fill's own eviction, the 5 queued sockets, and the login's accept and dial each
+    // need one descriptor. A cascade would close every idle socket.
+    assert!(
+        closed <= 10,
+        "{closed} of {} idle sockets closed",
+        idle.len()
+    );
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn every_login_gets_through_a_slow_flood_while_sessions_hold_descriptors() {
+    let dir = project_with_reader("e2e-limits-sessions-flood");
+    let _sweeping = sweeping();
+    let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
+    let rt = runtime();
+    let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
+    let stop = Arc::new(AtomicBool::new(false));
+    let evicted = Arc::new(AtomicUsize::new(0));
+
+    let flood = slow_flood(run.port, Arc::clone(&stop), Arc::clone(&evicted));
+    // Once the proxy closes a flood socket, its descriptor table is full.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while evicted.load(Ordering::Relaxed) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the flood never filled the table"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let answers = [(); 10].map(|()| select_42_through(&run));
+    stop.store(true, Ordering::Relaxed);
+    let flooded = flood.join().unwrap();
+    let output = run.finish();
+
+    assert_eq!(
+        answers,
+        [(); 10].map(|()| Ok("42".to_owned())),
+        "{flooded} flood sockets"
+    );
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_login_gets_through_when_idle_connections_take_every_descriptor() {
+    let dir = project_with_reader("e2e-limits-every-descriptor");
+    let _sweeping = sweeping();
+    let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
+    let rt = runtime();
+    let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
+
+    // The table is full, so accepting the login takes the descriptor its eviction freed,
+    // and its dial needs another.
+    let _idle = fill_descriptors(&run);
+    let answers = [(); 5].map(|()| select_42_through(&run));
+    let output = run.finish();
+
+    assert_eq!(answers, [(); 5].map(|()| Ok("42".to_owned())));
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }
