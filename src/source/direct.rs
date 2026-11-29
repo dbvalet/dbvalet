@@ -30,6 +30,7 @@ use connect::{connect, connect_with_cancel_tls};
 pub use doctor::{Check, doctor};
 use group_role::{AdminGrants, GroupRoleStatus, inspect_group_role, read_admin_grants};
 pub use init::{InitError, InitReport, init};
+use teardown::{DropFailure, SchemaHandover};
 
 /// For the whole admin connection: TCP, startup, authentication and its first setting.
 const ADMIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,13 +96,27 @@ impl CredentialSource for DirectSource {
         // Another alias's are that alias's sweep's, which connects to the database holding the
         // login's objects and never has its entries locked by this sweep.
         let mut has_entry = BTreeSet::new();
-        for listed in listed {
-            has_entry.insert(listed.login.clone());
-            if listed.alias != self.alias {
+        let mut listed = listed.into_iter();
+        while let Some(next) = listed.next() {
+            has_entry.insert(next.login.clone());
+            if next.alias != self.alias {
                 continue;
             }
-            match listed.lock() {
-                Some(State::Orphan(entry)) => sweep_orphan(&client, entry, &mut report).await,
+            match next.lock() {
+                Some(State::Orphan(entry)) => {
+                    if !sweep_orphan(&client, entry, &mut report).await {
+                        let mut not_reached: Vec<String> = listed
+                            .filter(|later| later.alias == self.alias)
+                            .map(|later| format!("its ledger's login `{}`", later.login))
+                            .collect();
+                        not_reached.push("any expired logins".to_owned());
+                        report.failures.push(SourceError::SweepStopped {
+                            alias: self.alias.clone(),
+                            not_reached: not_reached.join(", "),
+                        });
+                        return Ok(report);
+                    }
+                }
                 Some(State::Held) | None => {}
                 Some(State::Unreadable(err)) => report.failures.push(err.into()),
             }
@@ -116,17 +131,31 @@ impl CredentialSource for DirectSource {
                 return Ok(report);
             }
         };
-        for row in expired {
-            let login: String = row.get(0);
-            if !is_login_name(&login) || has_entry.contains(&login) {
-                continue;
-            }
+        let mut expired = expired
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .filter(|login| is_login_name(login) && !has_entry.contains(login));
+        while let Some(login) = expired.next() {
             match drop_leftover_login(&client, &login, None).await {
                 Ok(true) => report.dropped.push(login),
                 Ok(false) => {}
-                Err(reason) => report
-                    .failures
-                    .push(SourceError::DropLeftoverLogin { login, reason }),
+                Err(failure) => {
+                    report.failures.push(SourceError::DropLeftoverLogin {
+                        login,
+                        reason: failure.reason,
+                    });
+                    if failure.connection_unusable {
+                        let not_reached: Vec<String> =
+                            expired.map(|later| format!("`{later}`")).collect();
+                        if !not_reached.is_empty() {
+                            report.failures.push(SourceError::SweepStopped {
+                                alias: self.alias.clone(),
+                                not_reached: not_reached.join(", "),
+                            });
+                        }
+                        return Ok(report);
+                    }
+                }
             }
         }
         Ok(report)
@@ -654,11 +683,12 @@ pub(super) async fn drop_login(
     execute_drop(&client, user, reassign_to)
         .await
         .map(|_| ())
-        .map_err(drop_failed)
+        .map_err(|failure| drop_failed(failure.reason))
 }
 
-/// Drops the login of an entry whose run has ended, then removes the entry.
-async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepReport) {
+/// Drops the login of an entry whose run has ended, then removes the entry. Returns false when
+/// the connection must not be used for anything else.
+async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepReport) -> bool {
     let login = entry.login().to_owned();
     match sweep_login(client, &login, entry.read_only()).await {
         Ok(None) => {}
@@ -667,17 +697,22 @@ async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepR
             Ok(()) => report.already_gone.push(login),
             Err(err) => report.failures.push(err.into()),
         },
-        Err(reason) => report
-            .failures
-            .push(SourceError::DropLeftoverLogin { login, reason }),
+        Err(failure) => {
+            report.failures.push(SourceError::DropLeftoverLogin {
+                login,
+                reason: failure.reason,
+            });
+            return !failure.connection_unusable;
+        }
     }
+    true
 }
 
 async fn sweep_login(
     client: &Client,
     login: &str,
     read_only: Option<bool>,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<bool>, DropFailure> {
     // The creating connection may still hold its lock after dbvalet has gone away.
     // The existence check needs a fresh snapshot taken after that lock is gone.
     let ready: bool = client
@@ -703,7 +738,7 @@ async fn drop_leftover_login(
     client: &Client,
     user: &str,
     ledger_read_only: Option<bool>,
-) -> Result<bool, String> {
+) -> Result<bool, DropFailure> {
     let Some(role) = client
         .query_opt(
             "SELECT r.oid,
@@ -734,14 +769,19 @@ async fn drop_leftover_login(
         (true, _) => None,
         (false, [group]) => Some(group.as_str()),
         (false, []) => {
-            return Err("it belongs to no group role that could take over what it created".into());
+            return Err(
+                "it belongs to no group role that could take over what it created"
+                    .to_owned()
+                    .into(),
+            );
         }
         (false, _) => {
             return Err(format!(
                 "it belongs to {} group roles, so dbvalet can't tell which one should own \
                  what it created",
                 groups.len()
-            ));
+            )
+            .into());
         }
     };
     execute_drop(client, user, reassign_to).await
@@ -770,14 +810,14 @@ async fn execute_drop(
     client: &Client,
     user: &str,
     reassign_to: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, DropFailure> {
     teardown::roll_back_prepared(client, user).await?;
-    let open_schemas = match reassign_to {
-        Some(group) => teardown::schemas_to_open(client, user, group).await?,
-        None => Vec::new(),
+    let handover = match reassign_to {
+        Some(group) => teardown::schema_handover(client, user, group).await?,
+        None => SchemaHandover::default(),
     };
     let Err(err) = client
-        .batch_execute(&drop_login_sql(user, reassign_to, &open_schemas))
+        .batch_execute(&drop_login_sql(user, reassign_to, &handover))
         .await
     else {
         return Ok(true);
@@ -792,7 +832,7 @@ async fn execute_drop(
         .get(0);
     if still_exists {
         let prepared = teardown::prepared_transactions_note(client, user).await?;
-        Err(format!("{}{prepared}", describe_sql_error(&err)))
+        Err(format!("{}{prepared}", describe_sql_error(&err)).into())
     } else {
         Ok(false)
     }
@@ -835,9 +875,12 @@ async fn end_sessions(client: &Client, user: &str, role_oid: Option<u32>) -> Res
 /// dropped, including anything created despite read-only defaults (such as large objects
 /// before PostgreSQL 16).
 ///
-/// With a group, the group holds CREATE on `open_schemas` only while `REASSIGN OWNED` runs. One
-/// simple query is one transaction, so a failure anywhere leaves every grant as it was.
-fn drop_login_sql(user: &str, reassign_to: Option<&str>, open_schemas: &[String]) -> String {
+/// With a group, the login's own schemas in `handover` go to the group first, which needs only
+/// what `REASSIGN OWNED` already needed to hand them over: SET on the group, checked before a
+/// write run, and CREATE on the database. The group holds CREATE on the `open` schemas only
+/// while `REASSIGN OWNED` runs. One simple query is one transaction, so a failure anywhere
+/// leaves every owner and grant as it was.
+fn drop_login_sql(user: &str, reassign_to: Option<&str>, handover: &SchemaHandover) -> String {
     let login = quote_ident(user);
     match reassign_to {
         None => format!(
@@ -846,16 +889,33 @@ fn drop_login_sql(user: &str, reassign_to: Option<&str>, open_schemas: &[String]
         ),
         Some(group) => {
             let group = quote_ident(group);
-            let schemas = open_schemas.iter().map(|schema| quote_ident(schema));
-            let grants: String = schemas
-                .clone()
-                .map(|schema| format!("GRANT CREATE ON SCHEMA {schema} TO {group};\n"))
+            let take_overs: String = handover
+                .take_over
+                .iter()
+                .map(|schema| format!("ALTER SCHEMA {} OWNER TO {group};\n", quote_ident(schema)))
                 .collect();
-            let revokes: String = schemas
-                .map(|schema| format!("REVOKE CREATE ON SCHEMA {schema} FROM {group};\n"))
+            let grants: String = handover
+                .open
+                .iter()
+                .map(|schema| {
+                    format!(
+                        "GRANT CREATE ON SCHEMA {} TO {group};\n",
+                        quote_ident(schema)
+                    )
+                })
+                .collect();
+            let revokes: String = handover
+                .open
+                .iter()
+                .map(|schema| {
+                    format!(
+                        "REVOKE CREATE ON SCHEMA {} FROM {group};\n",
+                        quote_ident(schema)
+                    )
+                })
                 .collect();
             format!(
-                "{grants}REASSIGN OWNED BY {login} TO {group};
+                "{take_overs}{grants}REASSIGN OWNED BY {login} TO {group};
                  {revokes}DROP OWNED BY {login};
                  DROP ROLE {login};"
             )
@@ -951,7 +1011,7 @@ mod tests {
 
     #[test]
     fn dropping_a_read_only_login_skips_reassign_owned() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, &[]);
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, &SchemaHandover::default());
         assert!(!sql.contains("REASSIGN OWNED"), "{sql}");
         assert!(
             sql.contains("DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";"),
@@ -965,7 +1025,11 @@ mod tests {
 
     #[test]
     fn dropping_a_writable_login_reassigns_owned_objects_to_its_group() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), &[]);
+        let sql = drop_login_sql(
+            "dbvalet_aaaaaaaaaaaaaaaa",
+            Some("dbvalet_writer"),
+            &SchemaHandover::default(),
+        );
         assert!(
             sql.contains("REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\";"),
             "{sql}"
@@ -982,16 +1046,20 @@ mod tests {
     }
 
     #[test]
-    fn a_writable_login_gets_create_for_its_group_only_around_reassign_owned() {
+    fn a_writable_login_hands_over_its_schemas_and_opens_others_only_around_reassign_owned() {
         let sql = drop_login_sql(
             "dbvalet_aaaaaaaaaaaaaaaa",
             Some("dbvalet_writer"),
-            &["app".to_owned(), "odd\"name".to_owned()],
+            &SchemaHandover {
+                take_over: vec!["mine".to_owned()],
+                open: vec!["app".to_owned(), "odd\"name".to_owned()],
+            },
         );
         let statements: Vec<&str> = sql.split(';').map(str::trim).collect();
         assert_eq!(
             statements,
             [
+                "ALTER SCHEMA \"mine\" OWNER TO \"dbvalet_writer\"",
                 "GRANT CREATE ON SCHEMA \"app\" TO \"dbvalet_writer\"",
                 "GRANT CREATE ON SCHEMA \"odd\"\"name\" TO \"dbvalet_writer\"",
                 "REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\"",

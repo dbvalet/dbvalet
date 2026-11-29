@@ -7,8 +7,9 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use crate::support::{
-    DBVALET, SUPERUSER_URL, gc_command, output_within, printed, project_with_reader_and_admin,
-    runtime, server_version_num, superuser_count, superuser_sql, sweeping, text,
+    DBVALET, SUPERUSER_URL, create_reader_group, gc_command, login, output_within, printed,
+    project_with_reader_and_admin, runtime, server_version_num, superuser_count, superuser_sql,
+    sweeping, text,
 };
 
 /// Long enough for a run's mint and teardown, including one 10 s lock timeout, on a loaded
@@ -59,7 +60,8 @@ fn logins_named(login: &str) -> i64 {
     superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login)
 }
 
-/// The schema's ACL as PostgreSQL prints it, so a stray grant or grantor shows up.
+/// The schema's ACL as PostgreSQL prints it, so a stray grant or grantor shows up, or `default`
+/// while nobody has changed it (the owner holds USAGE and CREATE).
 fn schema_acl(schema: &str) -> String {
     runtime().block_on(async {
         let (client, connection) = tokio_postgres::connect(SUPERUSER_URL, tokio_postgres::NoTls)
@@ -68,7 +70,7 @@ fn schema_acl(schema: &str) -> String {
         tokio::spawn(connection);
         client
             .query_one(
-                "SELECT nspacl::text FROM pg_namespace WHERE nspname = $1",
+                "SELECT coalesce(nspacl::text, 'default') FROM pg_namespace WHERE nspname = $1",
                 &[&schema],
             )
             .await
@@ -186,6 +188,48 @@ fn a_write_run_that_revokes_create_on_its_own_schema_is_torn_down_and_the_group_
         format!("{{{login_name}=U/{login_name}}}")
     );
     assert_eq!(acl_after, "{e2e_td_own_group=U/e2e_td_own_group}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_creates_its_own_schema_hands_it_to_the_group_with_create_intact() {
+    let dir = project_with_writer("e2e-td-keep", "CREATEROLE");
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_keep_scratch CASCADE;
+         GRANT CREATE ON DATABASE postgres TO e2e_td_keep_group;",
+    );
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c 'CREATE SCHEMA e2e_td_keep_scratch' \
+         -c \"CREATE FUNCTION e2e_td_keep_scratch.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\"",
+    );
+    let acl_after = schema_acl("e2e_td_keep_scratch");
+    let schema_owner_is_group = superuser_count(
+        "SELECT count(*) FROM pg_namespace
+         WHERE nspname = 'e2e_td_keep_scratch' AND nspowner = to_regrole($1)",
+        "e2e_td_keep_group",
+    );
+    let group_can_create = superuser_count(
+        "SELECT count(*) FROM pg_namespace
+         WHERE nspname = 'e2e_td_keep_scratch' AND has_schema_privilege($1, oid, 'CREATE')",
+        "e2e_td_keep_group",
+    );
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_keep_scratch CASCADE;
+         REVOKE CREATE ON DATABASE postgres FROM e2e_td_keep_group;",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(schema_owner_is_group, 1);
+    assert_eq!(acl_after, "default");
+    assert_eq!(group_can_create, 1);
 }
 
 #[test]
@@ -451,14 +495,16 @@ SQL",
     );
 }
 
-/// Prepares one transaction per awkward gid, each containing `tag`. Two hold a table lock, so
-/// teardown can't drop the login without rolling them back. The rest would run
+/// Prepares one transaction per awkward gid, each containing `tag`. Three hold a table lock, so
+/// teardown can't drop the login without rolling them back; one of those has a multibyte
+/// character, which must survive the round trip. The rest would run
 /// `CREATE TABLE <group>.injected` if a gid were spliced into SQL unquoted.
 fn hostile_gids_script(group: &str, tag: &str) -> String {
     format!(
         r#"echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
 BEGIN; CREATE TABLE {group}.a (); PREPARE TRANSACTION '{tag} it''s';
 BEGIN; CREATE TABLE {group}.b (); PREPARE TRANSACTION '{tag} back\slash';
+BEGIN; CREATE TABLE {group}.c (); PREPARE TRANSACTION '{tag} café';
 BEGIN; PREPARE TRANSACTION '{tag} esc\''; CREATE TABLE {group}.injected (); --';
 BEGIN; PREPARE TRANSACTION '{tag} semi; CREATE TABLE {group}.injected (); --';
 BEGIN; PREPARE TRANSACTION '{tag} $$; CREATE TABLE {group}.injected (); $$';
@@ -485,7 +531,7 @@ fn prepared_transactions_with_hostile_gids_are_rolled_back_and_nothing_else_runs
     let stderr = text(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
-    assert_eq!(printed(&stdout, "prepared"), "6", "stderr: {stderr}");
+    assert_eq!(printed(&stdout, "prepared"), "7", "stderr: {stderr}");
     assert_eq!(logins_named(printed(&stdout, "login")), 0);
     assert_eq!(
         superuser_count(
@@ -523,7 +569,7 @@ fn hostile_gids_are_rolled_back_for_an_admin_without_standard_conforming_strings
     let stderr = text(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
-    assert_eq!(printed(&stdout, "prepared"), "6", "stderr: {stderr}");
+    assert_eq!(printed(&stdout, "prepared"), "7", "stderr: {stderr}");
     assert_eq!(logins_named(printed(&stdout, "login")), 0);
     assert_eq!(
         superuser_count(
@@ -543,7 +589,7 @@ fn hostile_gids_are_rolled_back_for_an_admin_without_standard_conforming_strings
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn a_prepared_transaction_in_another_database_is_named_in_the_teardown_error() {
+fn a_prepared_transaction_in_another_database_is_described_without_its_gid() {
     assert_prepared_transactions_enabled();
     if superuser_count(
         "SELECT count(*) FROM pg_database WHERE datname = $1",
@@ -556,31 +602,40 @@ fn a_prepared_transaction_in_another_database_is_named_in_the_teardown_error() {
     let dir = project_with_writer("e2e-td-other-db", "CREATEROLE");
 
     // An operator's session in the other database leaves a transaction prepared as the login
-    // that holds a lock on its role, which the run's own database can't release.
+    // that holds a lock on its role, which the run's own database can't release. Its gid carries
+    // the run's token and a terminal escape, neither of which dbvalet may print.
     let out = run_as(
         &dir,
         "reader",
         &format!(
-            "echo login=$PGUSER; psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
+            "echo login=$PGUSER; echo token=$PGPASSWORD; \
+             psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
 BEGIN;
 CREATE TABLE e2e_td_other_t ();
 ALTER TABLE e2e_td_other_t OWNER TO \"$PGUSER\";
 SET LOCAL ROLE \"$PGUSER\";
-PREPARE TRANSACTION 'e2e-td-other-gid';
+PREPARE TRANSACTION 'e2e-td-other-$PGPASSWORD-\x1b[31m';
 SQL"
         ),
     );
     let stdout = text(&out.stdout);
     let stderr = text(&out.stderr);
     let login_name = printed(&stdout, "login");
+    let token = printed(&stdout, "token");
     let left_behind = logins_named(login_name);
+    let run_logs: String = std::fs::read_dir(dir.join("state/dbvalet/runs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
     runtime().block_on(async {
         let (client, connection) = tokio_postgres::connect(other_db_url, tokio_postgres::NoTls)
             .await
             .unwrap();
         tokio::spawn(connection);
         client
-            .batch_execute("ROLLBACK PREPARED 'e2e-td-other-gid'")
+            .batch_execute(&format!(
+                "ROLLBACK PREPARED 'e2e-td-other-{token}-\x1b[31m'"
+            ))
             .await
             .unwrap();
     });
@@ -589,9 +644,91 @@ SQL"
     assert!(out.status.success(), "stderr: {stderr}");
     assert_eq!(left_behind, 1);
     assert!(stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert!(stderr.contains("\"e2e_td_other_db\""), "stderr: {stderr}");
     assert!(
-        stderr.contains("ROLLBACK PREPARED 'e2e-td-other-gid'"),
+        stderr.contains(&format!(
+            "SELECT gid FROM pg_prepared_xacts WHERE owner = '{login_name}'"
+        )),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("\"e2e_td_other_db\""), "stderr: {stderr}");
+    assert!(stderr.contains("ROLLBACK PREPARED"), "stderr: {stderr}");
+    assert!(!stderr.contains("e2e-td-other-"), "stderr: {stderr}");
+    assert!(!stderr.contains(token), "stderr: {stderr}");
+    assert!(!stderr.contains('\x1b'), "stderr: {stderr:?}");
+    assert!(!run_logs.is_empty());
+    assert!(!run_logs.contains(token), "run log: {run_logs}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_prepared_transaction_whose_gid_isnt_utf8_on_a_sql_ascii_database_is_rolled_back() {
+    assert_prepared_transactions_enabled();
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        "e2e_td_ascii_db",
+    ) == 0
+    {
+        superuser_sql(
+            "CREATE DATABASE e2e_td_ascii_db ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'
+                 TEMPLATE template0;",
+        );
+    }
+    create_reader_group();
+    superuser_sql(
+        "DROP ROLE IF EXISTS e2e_td_ascii;
+         CREATE ROLE e2e_td_ascii LOGIN CREATEROLE PASSWORD 'pw-e2e-td-ascii-admin';
+         GRANT dbvalet_reader TO e2e_td_ascii WITH ADMIN OPTION;",
+    );
+    let stored = login(
+        "e2e-td-ascii",
+        "postgresql://e2e_td_ascii:pw-e2e-td-ascii-admin@localhost:5432/e2e_td_ascii_db",
+    );
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-td-ascii");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        "[databases.e2e-td-ascii.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n",
+    )
+    .unwrap();
+
+    // SQL_ASCII stores the byte 0xff as it is, so the gid reaches dbvalet as text that isn't UTF-8.
+    let out = run_as(
+        &dir,
+        "reader",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
+BEGIN;
+PREPARE TRANSACTION E'e2e-td-ascii-\\xff';
+SQL
+psql -qAtXc \"SELECT 'prepared=' || count(*) FROM pg_prepared_xacts \
+              WHERE starts_with(gid, 'e2e-td-ascii-')\"",
+    );
+    let left_prepared = superuser_count(
+        "SELECT count(*) FROM pg_prepared_xacts WHERE starts_with(gid, $1)",
+        "e2e-td-ascii-",
+    );
+    if left_prepared > 0 {
+        runtime().block_on(async {
+            let (client, connection) = tokio_postgres::connect(
+                "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_ascii_db",
+                tokio_postgres::NoTls,
+            )
+            .await
+            .unwrap();
+            tokio::spawn(connection);
+            client
+                .batch_execute("ROLLBACK PREPARED E'e2e-td-ascii-\\xff'")
+                .await
+                .unwrap();
+        });
+    }
+
+    let stdout = text(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(printed(&stdout, "prepared"), "1", "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(left_prepared, 0);
 }
