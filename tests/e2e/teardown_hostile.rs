@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::support::{
     DBVALET, SUPERUSER_URL, gc_command, output_within, printed, project_with_reader_and_admin,
-    runtime, superuser_count, superuser_sql, sweeping, text,
+    runtime, server_version_num, superuser_count, superuser_sql, sweeping, text,
 };
 
 /// Long enough for a run's mint and teardown, including one 10 s lock timeout, on a loaded
@@ -508,7 +508,10 @@ fn prepared_transactions_with_hostile_gids_are_rolled_back_and_nothing_else_runs
 fn hostile_gids_are_rolled_back_for_an_admin_without_standard_conforming_strings() {
     assert_prepared_transactions_enabled();
     let dir = project_with_writer("e2e-td-gids-nonstd", "CREATEROLE");
-    superuser_sql("ALTER ROLE e2e_td_gids_nonstd SET standard_conforming_strings = off;");
+    // PostgreSQL 19 refuses `off` (0A000), so from 19 the admin's literals are always standard.
+    if server_version_num() < 190000 {
+        superuser_sql("ALTER ROLE e2e_td_gids_nonstd SET standard_conforming_strings = off;");
+    }
 
     let out = run_as(
         &dir,
