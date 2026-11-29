@@ -134,6 +134,44 @@ pub(super) fn connection_lost(client: &Client, err: &tokio_postgres::Error) -> b
         })
 }
 
+/// The SQLSTATE of the handover's own refusal, whose message dbvalet builds from schema OIDs.
+const HANDOVER_REFUSED: &str = "DV001";
+
+/// The SQLSTATE the handover raises, before changing anything, when no schema lacks the group's
+/// CREATE: every row its loop reads is one, so FOUND says whether there was any.
+const NOTHING_TO_HAND_OVER: &str = "DV002";
+
+/// The handover had nothing to do, so the plain batch was refused for another reason.
+pub(super) fn nothing_to_hand_over(err: &tokio_postgres::Error) -> bool {
+    err.code()
+        .is_some_and(|code| code.code() == NOTHING_TO_HAND_OVER)
+}
+
+/// Whether a write drop's plain batch failed where [`schema_handover_sql`] can succeed: the group
+/// lacks CREATE on a schema (42501), or PostgreSQL couldn't send that refusal because the schema's
+/// name isn't UTF-8 (22021). Never on a lost connection.
+pub(super) fn handover_may_help(client: &Client, err: &tokio_postgres::Error) -> bool {
+    err.code().is_some_and(|code| {
+        [
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+        ]
+        .contains(code)
+    }) && !connection_lost(client, err)
+}
+
+/// PostgreSQL's text only for the handover's own refusal: any other error's message can name a
+/// schema the run chose, such as one renamed while the handover ran.
+pub(super) fn describe_handover_error(err: &tokio_postgres::Error) -> String {
+    match err.code() {
+        Some(code) if code.code() != HANDOVER_REFUSED => format!(
+            "handing its schemas over to its group failed (SQLSTATE {})",
+            code.code()
+        ),
+        _ => describe_sql_error(err),
+    }
+}
+
 /// What a failed rollback says, by its SQLSTATE alone: the server's message can quote the gid,
 /// which the run chose. None when the transaction was already gone, finished by someone else
 /// after it was listed.
@@ -262,9 +300,14 @@ pub(super) fn schema_handover_sql(user: &str, group: &str) -> String {
                      refused := refused || lacking.oid;
                  END IF;
              END LOOP;
+             IF NOT FOUND THEN
+                 RAISE EXCEPTION USING
+                     ERRCODE = '{NOTHING_TO_HAND_OVER}',
+                     MESSAGE = 'no schema holding the login''s objects lacks its group''s CREATE';
+             END IF;
              IF pg_catalog.cardinality(refused) > 0 THEN
                  RAISE EXCEPTION USING
-                     ERRCODE = 'insufficient_privilege',
+                     ERRCODE = '{HANDOVER_REFUSED}',
                      MESSAGE = pg_catalog.format(
                          'its group %I lacks CREATE on the schemas with OID %s, which it needs to '
                          'take over the login''s functions or similar objects there, and the '
@@ -395,6 +438,30 @@ mod tests {
             sql.contains("group_name pg_catalog.text := ''dbvalet_writer'';"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn the_handovers_own_refusal_raises_the_sqlstate_whose_text_dbvalet_prints() {
+        let sql = schema_handover_sql("dbvalet_aaaaaaaaaaaaaaaa", "dbvalet_writer");
+        assert!(sql.contains("ERRCODE = ''DV001''"), "{sql}");
+        assert!(!sql.contains("insufficient_privilege"), "{sql}");
+    }
+
+    #[test]
+    fn the_handover_says_it_has_nothing_to_do_after_its_loop_and_before_it_reassigns() {
+        let sql = schema_handover_sql("dbvalet_aaaaaaaaaaaaaaaa", "dbvalet_writer");
+        let at = |step: &str| {
+            sql.find(step)
+                .unwrap_or_else(|| panic!("{step} missing: {sql}"))
+        };
+        let nothing = at("ERRCODE = ''DV002''");
+        assert!(at("END LOOP;") < at("IF NOT FOUND THEN"), "{sql}");
+        assert!(at("IF NOT FOUND THEN") < nothing, "{sql}");
+        assert!(
+            nothing < at("IF pg_catalog.cardinality(refused) > 0"),
+            "{sql}"
+        );
+        assert!(nothing < at("REASSIGN OWNED BY %I TO %I"), "{sql}");
     }
 
     #[test]

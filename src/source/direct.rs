@@ -818,19 +818,23 @@ async fn execute_drop(
     // The failed batch was one implicit transaction, already rolled back, so the retry starts
     // clean. Its error is dropped: the plain error can name a schema the run chose.
     let result = match plain {
-        Err(err)
-            if reassign_to.is_some()
-                && err.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
-                && !teardown::connection_lost(client, &err) =>
-        {
+        Err(err) if reassign_to.is_some() && teardown::handover_may_help(client, &err) => {
             teardown::require_plpgsql(client).await?;
-            client
+            match client
                 .batch_execute(&drop_login_sql(user, reassign_to, true))
                 .await
+            {
+                Ok(()) => Ok(()),
+                // No schema lacked CREATE, so the plain refusal was about something else.
+                Err(retry) if teardown::nothing_to_hand_over(&retry) => {
+                    Err(describe_sql_error(&err))
+                }
+                Err(retry) => Err(teardown::describe_handover_error(&retry)),
+            }
         }
-        plain => plain,
+        plain => plain.map_err(|err| describe_sql_error(&err)),
     };
-    let Err(err) = result else {
+    let Err(reason) = result else {
         return Ok(true);
     };
     let still_exists: bool = client
@@ -843,7 +847,7 @@ async fn execute_drop(
         .get(0);
     if still_exists {
         let prepared = teardown::prepared_transactions_note(client, user).await?;
-        Err(format!("{}{prepared}", describe_sql_error(&err)).into())
+        Err(format!("{reason}{prepared}").into())
     } else {
         Ok(false)
     }

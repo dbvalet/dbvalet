@@ -360,6 +360,7 @@ fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_gives_oids_
         stderr.contains("SELECT oid, nspname FROM pg_namespace WHERE oid IN ("),
         "stderr: {stderr}"
     );
+    assert!(stderr.contains("(SQLSTATE DV001)"), "stderr: {stderr}");
     assert!(!stderr.contains("e2e_td_third_\x1b"), "stderr: {stderr:?}");
     assert!(!stderr.contains('\x1b'), "stderr: {stderr:?}");
     assert!(
@@ -956,4 +957,85 @@ fn a_write_run_is_torn_down_where_the_operator_closed_pg_conversion() {
     assert!(out.status.success(), "stderr: {stderr}");
     assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
     assert_eq!(logins_named(printed(&stdout, "login")), 0);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down() {
+    create_sql_ascii_database();
+    create_reader_group();
+    sql_ascii_superuser_sql(
+        "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, 'e2e_td_asciig_') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;",
+    );
+    superuser_sql(
+        "DROP ROLE IF EXISTS e2e_td_asciig;
+         DROP ROLE IF EXISTS e2e_td_asciig_group;
+         CREATE ROLE e2e_td_asciig LOGIN CREATEROLE PASSWORD 'pw-e2e-td-asciig-admin';
+         GRANT dbvalet_reader TO e2e_td_asciig WITH ADMIN OPTION;
+         CREATE ROLE e2e_td_asciig_group NOLOGIN;
+         GRANT e2e_td_asciig_group TO e2e_td_asciig WITH ADMIN OPTION;
+         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciig_group;",
+    );
+    sql_ascii_superuser_sql("CREATE SCHEMA e2e_td_asciig_group AUTHORIZATION e2e_td_asciig_group;");
+    let stored = login(
+        "e2e-td-asciig",
+        "postgresql://e2e_td_asciig:pw-e2e-td-asciig-admin@localhost:5432/e2e_td_ascii_db",
+    );
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-td-asciig");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        "[databases.e2e-td-asciig.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
+         writer = { member_of = \"e2e_td_asciig_group\", read_only = false }\n",
+    )
+    .unwrap();
+
+    // The group keeps owning the schema, so the plain REASSIGN OWNED is refused, naming a schema
+    // that ends in the byte 0xe9, which PostgreSQL can't convert for a UTF-8 client.
+    let out = run_as(
+        &dir,
+        "writer",
+        r#"echo login=$PGUSER; printf '%s\n' \
+             "SET client_encoding = 'SQL_ASCII';" \
+             "ALTER SCHEMA e2e_td_asciig_group RENAME TO \"e2e_td_asciig_caf$(printf '\351')\";" \
+             "CREATE FUNCTION \"e2e_td_asciig_caf$(printf '\351')\".f() RETURNS int
+                  LANGUAGE sql AS 'SELECT 1';" \
+             "REVOKE CREATE ON SCHEMA \"e2e_td_asciig_caf$(printf '\351')\"
+                  FROM e2e_td_asciig_group;" \
+             | psql -v ON_ERROR_STOP=1 -qAtX"#,
+    );
+    let functions_owned_by_group = sql_ascii_superuser_count(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE starts_with(n.nspname::text, 'e2e_td_asciig_caf') AND p.proowner = to_regrole($1)",
+        "e2e_td_asciig_group",
+    );
+    let stdout = text(&out.stdout);
+    let login_name = printed(&stdout, "login").to_owned();
+    let left_behind = logins_named(&login_name);
+    // Dropping the schema takes the function with it, so a login left behind owns nothing.
+    sql_ascii_superuser_sql(
+        "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, 'e2e_td_asciig_') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;",
+    );
+    superuser_sql(&format!(
+        "DROP ROLE IF EXISTS \"{login_name}\";
+         REVOKE CREATE ON DATABASE e2e_td_ascii_db FROM e2e_td_asciig_group;"
+    ));
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(left_behind, 0, "stderr: {stderr}");
+    assert_eq!(functions_owned_by_group, 1);
 }
