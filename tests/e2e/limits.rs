@@ -182,7 +182,11 @@ fn select_42_through(run: &LimitedRun) -> Result<String, String> {
         };
         match tokio::time::timeout(LOGIN_WITHIN, login).await {
             Ok(answer) => answer.map_err(|err| match err.as_db_error() {
-                Some(refusal) => format!("{err}: {}", refusal.message()),
+                Some(refusal) => format!(
+                    "db error {}{}",
+                    refusal.code().code(),
+                    descriptor_label(refusal.message())
+                ),
                 None => err.to_string(),
             }),
             Err(_) => Err(format!("no answer within {LOGIN_WITHIN:?}")),
@@ -277,9 +281,10 @@ fn hold_sessions(
 }
 
 /// Opens idle connections one at a time until the proxy has to close one to accept the
-/// next, which shows its descriptor table is full.
+/// next, which shows its descriptor table is full. It's done before the first socket could
+/// reach its handshake deadline, so that close is an eviction.
 fn fill_descriptors(run: &LimitedRun) -> Vec<TcpStream> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut idle = Vec::new();
     while closed_count(&idle) == 0 {
         let before = run.open_descriptors();
@@ -291,43 +296,136 @@ fn fill_descriptors(run: &LimitedRun) -> Vec<TcpStream> {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(Instant::now() < deadline, "the fill outlived the deadline");
     }
     idle
 }
 
-/// How many of `sockets` the proxy closed without a word.
+/// How many of `sockets` the proxy closed without a word. Peeks, so a refusal it sent
+/// stays unread and never counts.
 fn closed_count(sockets: &[TcpStream]) -> usize {
     sockets
         .iter()
-        .filter(|socket| {
-            socket.set_nonblocking(true).unwrap();
-            let mut reader: &TcpStream = socket;
-            matches!(reader.read(&mut [0; 1]), Ok(0))
-        })
+        .filter(|socket| silently_closed(socket))
         .count()
 }
 
-/// Opens and holds one idle connection every [`FLOOD_INTERVAL`] until `stop` is set, and
-/// keeps `evicted` at how many of them the proxy has closed.
-fn slow_flood(
-    port: u16,
-    stop: Arc<AtomicBool>,
-    evicted: Arc<AtomicUsize>,
-) -> thread::JoinHandle<usize> {
+fn silently_closed(socket: &TcpStream) -> bool {
+    socket.set_nonblocking(true).unwrap();
+    matches!(socket.peek(&mut [0; 1]), Ok(0))
+}
+
+/// What flood threads report, and their stop signal.
+#[derive(Default)]
+struct Flood {
+    stop: AtomicBool,
+    opened: AtomicUsize,
+    evicted: AtomicUsize,
+}
+
+impl Flood {
+    /// Whether a flood thread started at `started` should go on.
+    fn going(&self, started: Instant) -> bool {
+        !self.stop.load(Ordering::Relaxed) && started.elapsed() < RUN_DEADLINE
+    }
+
+    /// Waits until the proxy has closed a flood socket, which shows its table is full.
+    fn wait_for_an_eviction(&self) {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        while self.evicted.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the flood never filled the table"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Stops the flood when dropped, so a failing test never leaves one running.
+struct StopFlood(Arc<Flood>);
+
+impl Drop for StopFlood {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Opens and holds one idle connection every [`FLOOD_INTERVAL`] until the flood stops.
+fn slow_flood(port: u16, flood: Arc<Flood>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let started = Instant::now();
         let mut held = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
+        while flood.going(started) {
             if let Ok(socket) =
                 TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
             {
                 held.push(socket);
+                flood.opened.fetch_add(1, Ordering::Relaxed);
             }
-            evicted.store(closed_count(&held), Ordering::Relaxed);
+            flood.evicted.store(closed_count(&held), Ordering::Relaxed);
             // The flood's pace, which is the point of it, not a wait.
             thread::sleep(FLOOD_INTERVAL);
         }
-        held.len()
     })
+}
+
+/// Holds one idle connection, and opens the next as soon as the proxy closes it, until the
+/// flood stops.
+fn reconnecting_flood(port: u16, flood: Arc<Flood>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let started = Instant::now();
+        while flood.going(started) {
+            let Ok(socket) =
+                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
+            else {
+                // The listen queue is full; a real flood would retry too.
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            flood.opened.fetch_add(1, Ordering::Relaxed);
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut reader = &socket;
+            while flood.going(started) {
+                match reader.read(&mut [0; 256]) {
+                    Ok(0) => {
+                        flood.evicted.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    })
+}
+
+/// Logs in through the proxy at least `count` times, and until the flood has opened `fresh`
+/// more connections, so the flood runs throughout.
+fn logins_during(
+    run: &LimitedRun,
+    flood: &Flood,
+    count: usize,
+    fresh: usize,
+) -> Vec<Result<String, String>> {
+    let opened_before = flood.opened.load(Ordering::Relaxed);
+    let deadline = Instant::now() + RUN_DEADLINE / 2;
+    let mut answers = Vec::new();
+    while answers.len() < count || flood.opened.load(Ordering::Relaxed) < opened_before + fresh {
+        assert!(
+            Instant::now() < deadline,
+            "the flood stopped opening connections"
+        );
+        answers.push(select_42_through(run));
+    }
+    answers
 }
 
 fn cpu_ticks_over_sample(run: &LimitedRun) -> u64 {
@@ -540,29 +638,17 @@ fn every_login_gets_through_a_slow_flood_while_sessions_hold_descriptors() {
     let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
     let rt = runtime();
     let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
-    let stop = Arc::new(AtomicBool::new(false));
-    let evicted = Arc::new(AtomicUsize::new(0));
+    let flood = Arc::new(Flood::default());
+    let stop = StopFlood(Arc::clone(&flood));
 
-    let flood = slow_flood(run.port, Arc::clone(&stop), Arc::clone(&evicted));
-    // Once the proxy closes a flood socket, its descriptor table is full.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while evicted.load(Ordering::Relaxed) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the flood never filled the table"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    let answers = [(); 10].map(|()| select_42_through(&run));
-    stop.store(true, Ordering::Relaxed);
-    let flooded = flood.join().unwrap();
+    let worker = slow_flood(run.port, Arc::clone(&flood));
+    flood.wait_for_an_eviction();
+    let answers = logins_during(&run, &flood, 10, 2);
+    drop(stop);
+    worker.join().unwrap();
     let output = run.finish();
 
-    assert_eq!(
-        answers,
-        [(); 10].map(|()| Ok("42".to_owned())),
-        "{flooded} flood sockets"
-    );
+    assert_eq!(answers, vec![Ok("42".to_owned()); answers.len()]);
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }
 
@@ -608,5 +694,39 @@ fn two_logins_held_at_the_token_both_get_through_a_full_descriptor_table() {
     // The first login's session takes any descriptor left over, so the table is full.
     assert_eq!(open_after_first, SESSIONS_LEAVE_ROOM_LIMIT as usize);
     assert_eq!(second_answer, Ok(()));
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn every_login_gets_through_a_flood_that_reconnects_as_soon_as_it_is_closed() {
+    let dir = project_with_reader("e2e-limits-reconnecting-flood");
+    let _sweeping = sweeping();
+    // From the PR #90 interrogate: macOS's default soft limit, with 80 sessions leaving
+    // fewer descriptors than the 150 flood threads want.
+    let run = LimitedRun::start(&dir, 256);
+    let rt = runtime();
+    let _sessions = hold_sessions(&rt, &run, 80);
+    let flood = Arc::new(Flood::default());
+    let stop = StopFlood(Arc::clone(&flood));
+
+    let workers: Vec<_> = (0..150)
+        .map(|_| reconnecting_flood(run.port, Arc::clone(&flood)))
+        .collect();
+    flood.wait_for_an_eviction();
+    let answers = logins_during(&run, &flood, 200, 1000);
+    drop(stop);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let output = run.finish();
+
+    let failed: Vec<_> = answers.iter().filter(|answer| answer.is_err()).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} logins failed: {failed:?}",
+        failed.len(),
+        answers.len()
+    );
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }
