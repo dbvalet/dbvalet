@@ -73,15 +73,16 @@ fn a_read_only_run_by_an_admin_with_a_role_default_drops_its_login_and_its_large
 
     let out = {
         let _sweeping = sweeping();
-        // PostgreSQL 16 and later refuse lo_from_bytea in a read-only transaction; 15 lets
-        // the login own a large object, which its teardown must drop rather than hand over.
+        // PostgreSQL 15 lets the login own a large object, which its teardown must drop rather
+        // than hand over; 16 and later refuse lo_from_bytea in a read-only transaction. The
+        // child fails unless psql gives one of those two answers, so a failed connection fails.
         output_within(
             run_command_as(
                 &dir,
                 "reader",
                 "echo login=$PGUSER; \
-                 psql -qAtXc \"SELECT lo_from_bytea(0, 'written by e2e-rd-reader')\" \
-                 || echo refused",
+                 psql -qAtXc \"SELECT lo_from_bytea(0, 'written by e2e-rd-reader')\" 2>&1 \
+                 | grep -E '^[0-9]+$|cannot execute lo_from_bytea\\(\\) in a read-only transaction'",
             ),
             RUN_LIMIT,
         )
