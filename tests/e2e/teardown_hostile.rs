@@ -97,6 +97,13 @@ const SQL_ASCII_DB_URL: &str = "postgresql://postgres:e2e-throwaway@localhost:54
 fn create_sql_ascii_database() {
     static CREATED: Once = Once::new();
     CREATED.call_once(|| {
+        if superuser_count(
+            "SELECT count(*) FROM pg_database WHERE datname = $1 AND encoding = 0",
+            "e2e_td_ascii_db",
+        ) == 1
+        {
+            return;
+        }
         superuser_sql(
             "CREATE DATABASE e2e_td_ascii_db ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'
                  TEMPLATE template0;",
@@ -308,17 +315,21 @@ fn gc_after_a_killed_write_run_that_revoked_its_groups_create_drops_the_login() 
     );
 }
 
+/// A schema owned by a role the admin can't act as, named with a terminal escape that dbvalet must
+/// never print.
+const THIRD_SCHEMA: &str = "\"e2e_td_third_\x1b[31m\"";
+
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_names_the_schema_and_fix() {
+fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_gives_oids_and_the_fix() {
     let dir = project_with_writer("e2e-td-third", "CREATEROLE");
-    superuser_sql(
-        "DROP SCHEMA IF EXISTS e2e_td_third_schema CASCADE;
+    superuser_sql(&format!(
+        "DROP SCHEMA IF EXISTS {THIRD_SCHEMA} CASCADE;
          DROP ROLE IF EXISTS e2e_td_third_owner;
          CREATE ROLE e2e_td_third_owner NOLOGIN;
-         CREATE SCHEMA e2e_td_third_schema AUTHORIZATION e2e_td_third_owner;
-         GRANT USAGE, CREATE ON SCHEMA e2e_td_third_schema TO e2e_td_third_group;",
-    );
+         CREATE SCHEMA {THIRD_SCHEMA} AUTHORIZATION e2e_td_third_owner;
+         GRANT USAGE, CREATE ON SCHEMA {THIRD_SCHEMA} TO e2e_td_third_group;"
+    ));
 
     // The schema's owner, not the run, takes the group's CREATE away after the function exists.
     let out = run_as(
@@ -326,10 +337,9 @@ fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_names_the_s
         "writer",
         &format!(
             "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
-             -c \"CREATE FUNCTION e2e_td_third_schema.f() RETURNS int LANGUAGE sql \
-                  AS 'SELECT 1'\" \
+             -c 'CREATE FUNCTION {THIRD_SCHEMA}.f() RETURNS int LANGUAGE sql AS $$SELECT 1$$' \
              && psql '{SUPERUSER_URL}' -v ON_ERROR_STOP=1 -qAtX \
-             -c 'REVOKE CREATE ON SCHEMA e2e_td_third_schema FROM e2e_td_third_group'"
+             -c 'REVOKE CREATE ON SCHEMA {THIRD_SCHEMA} FROM e2e_td_third_group'"
         ),
     );
     let stdout = text(&out.stdout);
@@ -341,15 +351,17 @@ fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_names_the_s
          DROP OWNED BY \"{login_name}\"; DROP ROLE \"{login_name}\";"
     ));
     let dropped_by_the_suggested_sql = logins_named(login_name);
-    superuser_sql("DROP SCHEMA IF EXISTS e2e_td_third_schema CASCADE;");
+    superuser_sql(&format!("DROP SCHEMA IF EXISTS {THIRD_SCHEMA} CASCADE;"));
 
     assert!(out.status.success(), "stderr: {stderr}");
     assert_eq!(left_behind, 1);
     assert!(stderr.contains("dbvalet:"), "stderr: {stderr}");
     assert!(
-        stderr.contains("lacks CREATE on schema e2e_td_third_schema,"),
+        stderr.contains("SELECT oid, nspname FROM pg_namespace WHERE oid IN ("),
         "stderr: {stderr}"
     );
+    assert!(!stderr.contains("e2e_td_third_\x1b"), "stderr: {stderr:?}");
+    assert!(!stderr.contains('\x1b'), "stderr: {stderr:?}");
     assert!(
         stderr.contains(&format!(
             "REASSIGN OWNED BY \"{login_name}\" TO \"e2e_td_third_group\"; \
