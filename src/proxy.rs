@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -98,8 +99,31 @@ struct Access {
     sql_log: Option<RunLog>,
     deadline: AccessDeadline,
     cancel_targets: CancelTargets,
-    /// A login or cancel has a dial to make and the proxy is out of descriptors.
+    /// A login or cancel has a dial to make and the proxy is out of descriptors, or the last
+    /// such dial is done.
     descriptor_wanted: Notify,
+    /// Dials waiting for a descriptor, counted by [`WaitingDial`].
+    dials_waiting: AtomicUsize,
+}
+
+/// Counts a dial waiting for a descriptor while it lives, so the accept loop leaves freed
+/// descriptors to it. A drop guard, so a dial that's aborted or panics can't leak the count
+/// and stop the listener for good.
+struct WaitingDial<'a>(&'a Access);
+
+impl<'a> WaitingDial<'a> {
+    fn new(access: &'a Access) -> Self {
+        access.dials_waiting.fetch_add(1, Ordering::Relaxed);
+        Self(access)
+    }
+}
+
+impl Drop for WaitingDial<'_> {
+    fn drop(&mut self) {
+        self.0.dials_waiting.fetch_sub(1, Ordering::Relaxed);
+        // So the accept loop accepts again.
+        self.0.descriptor_wanted.notify_one();
+    }
 }
 
 /// Listens on a random port of 127.0.0.1 until [`Proxy::stop`].
@@ -139,6 +163,7 @@ pub async fn start(
         deadline,
         cancel_targets: Mutex::default(),
         descriptor_wanted: Notify::new(),
+        dials_waiting: AtomicUsize::new(0),
     });
     // The accept loop's eviction relies on no task running between its check and its abort.
     assert_eq!(
@@ -188,9 +213,23 @@ async fn accept(
     // passes that check between the pruning below and an abort.
     let mut pending: VecDeque<(AbortHandle, Weak<()>)> = VecDeque::new();
     loop {
+        // While a dial waits for a descriptor, new clients wait in the kernel's backlog; a
+        // dial gives up at its handshake deadline, so that's at most 10 s.
+        let accepting = access.dials_waiting.load(Ordering::Relaxed) == 0;
         tokio::select! {
+            // In this order, so a dial's wake is handled before the listener could take the
+            // descriptor it frees.
+            biased;
             _ = &mut stopped => break,
-            accepted = listener.accept() => match accepted {
+            () = access.descriptor_wanted.notified() => {
+                // A wake after the last waiting dial is done only lets the listener accept
+                // again.
+                if access.dials_waiting.load(Ordering::Relaxed) > 0 {
+                    evict_oldest(&mut pending);
+                }
+            }
+            Some(_) = connections.join_next() => {}
+            accepted = listener.accept(), if accepting => match accepted {
                 Ok((client, _)) => {
                     let handshake_deadline = Instant::now() + handshake_timeout;
                     pending.retain(|(_, unauthenticated)| unauthenticated.strong_count() > 0);
@@ -218,11 +257,6 @@ async fn accept(
                     }
                 }
             },
-            () = access.descriptor_wanted.notified() => {
-                // The dial retries shortly, so it gets the descriptor this frees.
-                evict_oldest(&mut pending);
-            }
-            Some(_) = connections.join_next() => {}
         }
     }
     connections.shutdown().await;
@@ -449,6 +483,8 @@ mod tests {
     const TEST_DEADLINE: Duration = Duration::from_secs(20);
     /// Long enough for a loopback login, short enough to keep these tests quick.
     const SHORT_HANDSHAKE: Duration = Duration::from_millis(500);
+    /// Far longer than a loopback accept takes, so a listener that accepts too soon fails.
+    const QUEUED_FOR: Duration = Duration::from_millis(200);
     /// Far more connections than any of these tests opens.
     const NO_CAP: usize = 1_000;
     const RUN_TOKEN: &str = "run-token";
@@ -477,6 +513,7 @@ mod tests {
             deadline: AccessDeadline::after(Duration::from_secs(60)),
             cancel_targets: Mutex::default(),
             descriptor_wanted: Notify::new(),
+            dials_waiting: AtomicUsize::new(0),
         }
     }
 
@@ -573,6 +610,7 @@ mod tests {
             deadline: AccessDeadline::after(Duration::from_secs(60)),
             cancel_targets: Mutex::default(),
             descriptor_wanted: Notify::new(),
+            dials_waiting: AtomicUsize::new(0),
         };
         let key = CancelKey::parse(b"\0\0\x30\x39\xde\xad\xbe\xef").unwrap();
         let first_server = "[::1]:5432".parse().unwrap();
@@ -838,6 +876,94 @@ mod tests {
         .await;
     }
 
+    /// Runs the accept loop on `access` until the returned sender is dropped.
+    async fn listen_shared(access: &Arc<Access>) -> (SocketAddr, oneshot::Sender<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(accept(
+            listener,
+            Arc::clone(access),
+            stopped,
+            HANDSHAKE_TIMEOUT,
+            NO_CAP,
+        ));
+        (address, stop)
+    }
+
+    /// Connects and sends a startup; the proxy asks for the token once it has accepted.
+    async fn send_startup(proxy: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let mut startup = BytesMut::new();
+        frontend::startup_message([("user", "agent")], &mut startup).unwrap();
+        client.write_all(&startup).await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn the_listener_leaves_freed_descriptors_to_a_waiting_dial_until_it_is_aborted() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let access = Arc::new(access(&upstream));
+            let (proxy, _stop) = listen_shared(&access).await;
+            let dialing = {
+                let access = Arc::clone(&access);
+                tokio::spawn(async move {
+                    let _waiting = WaitingDial::new(&access);
+                    access.descriptor_wanted.notify_one();
+                    std::future::pending::<()>().await;
+                })
+            };
+            while access.dials_waiting.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+
+            let mut queued = send_startup(proxy).await;
+            let mut prompt = [0; 9];
+            let while_dialing = tokio::time::timeout(QUEUED_FOR, queued.read_exact(&mut prompt))
+                .await
+                .is_ok();
+            // Checked here: an early accept has already used up the prompt read below.
+            assert!(!while_dialing, "the listener accepted while a dial waited");
+            dialing.abort();
+            let _ = dialing.await;
+            let waiting_after = access.dials_waiting.load(Ordering::Relaxed);
+            tokio::time::timeout(LOOPBACK_TIMEOUT, queued.read_exact(&mut prompt))
+                .await
+                .expect("the listener didn't accept again")
+                .unwrap();
+
+            assert_eq!(waiting_after, 0);
+            assert_eq!(prompt, AUTHENTICATION_CLEARTEXT_PASSWORD);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_with_no_dial_waiting_closes_no_connection() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let access = Arc::new(access(&upstream));
+            let (proxy, _stop) = listen_shared(&access).await;
+            let mut idle = send_startup(proxy).await;
+            let mut prompt = [0; 9];
+            idle.read_exact(&mut prompt).await.unwrap();
+
+            access.descriptor_wanted.notify_one();
+            // The loop handles the wake before it accepts this client, so the wake is done
+            // once this client is asked for its token.
+            let mut later = send_startup(proxy).await;
+            later.read_exact(&mut prompt).await.unwrap();
+            let still_open = matches!(
+                idle.try_read(&mut [0; 1]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock
+            );
+
+            assert!(still_open, "a stale wake closed a connection");
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_dial_short_of_descriptors_closes_the_oldest_connection_that_has_not_logged_in() {
         bounded(async {
@@ -865,8 +991,10 @@ mod tests {
             }
             let [mut oldest, mut newer] = <[TcpStream; 2]>::try_from(clients).unwrap();
 
+            let waiting = WaitingDial::new(&access);
             access.descriptor_wanted.notify_one();
             let received = read_until_closed(&mut oldest).await;
+            drop(waiting);
             let mut password = BytesMut::new();
             frontend::password_message(RUN_TOKEN.as_bytes(), &mut password).unwrap();
             newer.write_all(&password).await.unwrap();

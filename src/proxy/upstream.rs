@@ -20,7 +20,7 @@ use tokio_util::either::Either;
 use super::client::CancelKey;
 use super::{
     Access, DIAL_RETRY_PAUSE, ENCRYPTION_REQUEST_LEN, ERROR_RESPONSE_TAG,
-    NEGOTIATE_PROTOCOL_VERSION_TAG, out_of_descriptors,
+    NEGOTIATE_PROTOCOL_VERSION_TAG, WaitingDial, out_of_descriptors,
 };
 use crate::endpoint::ChannelBinding as ChannelBindingMode;
 use crate::tls;
@@ -191,11 +191,15 @@ pub(super) async fn forward_cancel(
 }
 
 /// Dials `address`. While the proxy is out of descriptors, asks the accept loop to close an
-/// idle handshake and tries again, until the caller's handshake deadline.
+/// idle handshake and to leave the descriptor to this dial, and tries again, until the
+/// caller's handshake deadline.
 async fn dial(access: &Access, address: impl ToSocketAddrs + Copy) -> io::Result<TcpStream> {
+    // Dropped however the dial ends: connected, failed or aborted at the deadline.
+    let mut waiting = None;
     loop {
         match TcpStream::connect(address).await {
             Err(err) if out_of_descriptors(&err) => {
+                waiting.get_or_insert_with(|| WaitingDial::new(access));
                 access.descriptor_wanted.notify_one();
                 tokio::time::sleep(DIAL_RETRY_PAUSE).await;
             }
@@ -613,6 +617,7 @@ mod tests {
             deadline: AccessDeadline::after(LOOPBACK_TIMEOUT),
             cancel_targets: Mutex::default(),
             descriptor_wanted: tokio::sync::Notify::new(),
+            dials_waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
