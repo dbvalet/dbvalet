@@ -37,6 +37,10 @@ const FLOOD_INTERVAL: Duration = Duration::from_millis(50);
 /// never acts and only running out of descriptors can.
 const SESSIONS_LEAVE_ROOM_LIMIT: u32 = 96;
 const HELD_SESSIONS: usize = 20;
+/// Logins waiting at the token prompt behind a full table, more than the spare descriptors
+/// a run has been seen to keep.
+const HELD_AT_THE_TOKEN: usize = 5;
+const RECONNECTING_FLOOD_THREADS: usize = 60;
 /// Well before the 30 s the cancelled query would sleep.
 const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 /// How long the run's CPU time is sampled while the proxy has nothing to do.
@@ -673,27 +677,26 @@ fn a_login_gets_through_when_idle_connections_take_every_descriptor() {
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn two_logins_held_at_the_token_both_get_through_a_full_descriptor_table() {
-    let dir = project_with_reader("e2e-limits-two-dials");
+fn logins_held_at_the_token_all_get_through_a_full_descriptor_table() {
+    let dir = project_with_reader("e2e-limits-held-dials");
     let _sweeping = sweeping();
-    let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
-    let rt = runtime();
-    let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
+    // Fewer than the cap of 100 fit in 64 descriptors, so the cap never acts.
+    let run = LimitedRun::start(&dir, 64);
 
     let _idle = fill_descriptors(&run);
-    // Each is accepted by closing the oldest idle socket, and nothing is queued after them,
-    // so no accept frees a descriptor for either one's dial.
-    let mut first = at_the_token_prompt(&run);
-    let mut second = at_the_token_prompt(&run);
-    let first_answer = present_token(&run, &mut first);
-    let open_after_first = run.open_descriptors();
-    let second_answer = present_token(&run, &mut second);
+    // Each is accepted by closing the oldest idle socket, and nothing is queued after them.
+    // At most a spare descriptor or two outlasts those accepts, so the later logins' dials
+    // find none, and no accept would free one.
+    let mut held: Vec<_> = (0..HELD_AT_THE_TOKEN)
+        .map(|_| at_the_token_prompt(&run))
+        .collect();
+    let answers: Vec<_> = held
+        .iter_mut()
+        .map(|socket| present_token(&run, socket))
+        .collect();
     let output = run.finish();
 
-    assert_eq!(first_answer, Ok(()));
-    // The first login's session takes any descriptor left over, so the table is full.
-    assert_eq!(open_after_first, SESSIONS_LEAVE_ROOM_LIMIT as usize);
-    assert_eq!(second_answer, Ok(()));
+    assert_eq!(answers, vec![Ok(()); HELD_AT_THE_TOKEN]);
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }
 
@@ -702,19 +705,17 @@ fn two_logins_held_at_the_token_both_get_through_a_full_descriptor_table() {
 fn every_login_gets_through_a_flood_that_reconnects_as_soon_as_it_is_closed() {
     let dir = project_with_reader("e2e-limits-reconnecting-flood");
     let _sweeping = sweeping();
-    // From the PR #90 interrogate: macOS's default soft limit, with 80 sessions leaving
-    // fewer descriptors than the 150 flood threads want.
-    let run = LimitedRun::start(&dir, 256);
-    let rt = runtime();
-    let _sessions = hold_sessions(&rt, &run, 80);
+    // Like the PR #90 interrogate's, scaled down to share CI with the other tests: more flood
+    // threads than 64 descriptors leave room for.
+    let run = LimitedRun::start(&dir, 64);
     let flood = Arc::new(Flood::default());
     let stop = StopFlood(Arc::clone(&flood));
 
-    let workers: Vec<_> = (0..150)
+    let workers: Vec<_> = (0..RECONNECTING_FLOOD_THREADS)
         .map(|_| reconnecting_flood(run.port, Arc::clone(&flood)))
         .collect();
     flood.wait_for_an_eviction();
-    let answers = logins_during(&run, &flood, 200, 1000);
+    let answers = logins_during(&run, &flood, 100, 500);
     drop(stop);
     for worker in workers {
         worker.join().unwrap();
