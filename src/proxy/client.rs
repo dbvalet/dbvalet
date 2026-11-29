@@ -202,6 +202,11 @@ pub(super) async fn refuse(
     sqlstate: &str,
     message: &str,
 ) -> io::Result<()> {
+    client.write_all(&error_response(sqlstate, message)).await
+}
+
+/// A FATAL `ErrorResponse` frame.
+pub(super) fn error_response(sqlstate: &str, message: &str) -> Vec<u8> {
     let mut fields = Vec::new();
     for (field, value) in [
         (b'S', "FATAL"),
@@ -218,7 +223,7 @@ pub(super) async fn refuse(
     let mut frame = vec![ERROR_RESPONSE_TAG];
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(&fields);
-    client.write_all(&frame).await
+    frame
 }
 
 fn invalid_data(message: &'static str) -> io::Error {

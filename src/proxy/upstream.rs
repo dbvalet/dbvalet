@@ -55,7 +55,7 @@ pub(super) enum UpstreamRefusal {
     Failed(String),
 }
 
-type UpstreamStream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
+pub(super) type UpstreamStream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
 
 /// Starts an upstream session as the temporary login with the client's parameters, except
 /// `user` and `database`. Returns it after `AuthenticationOk`, with the bytes read past it
