@@ -12,8 +12,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use postgres_protocol::message::frontend;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use tokio_postgres::error::SqlState;
 
@@ -186,6 +188,68 @@ fn select_42_through(run: &LimitedRun) -> Result<String, String> {
             Err(_) => Err(format!("no answer within {LOGIN_WITHIN:?}")),
         }
     })
+}
+
+/// One backend message: its tag and its body.
+fn read_frame(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut header = [0; 5];
+    socket.read_exact(&mut header).unwrap();
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let mut body = vec![0; len - 4];
+    socket.read_exact(&mut body).unwrap();
+    (header[0], body)
+}
+
+/// Connects and sends a startup, then waits for the proxy to ask for the token.
+fn at_the_token_prompt(run: &LimitedRun) -> TcpStream {
+    let mut socket = TcpStream::connect(("127.0.0.1", run.port)).unwrap();
+    socket.set_read_timeout(Some(LOGIN_WITHIN)).unwrap();
+    let mut startup = BytesMut::new();
+    frontend::startup_message(
+        [("user", run.login.as_str()), ("database", "postgres")],
+        &mut startup,
+    )
+    .unwrap();
+    socket.write_all(&startup).unwrap();
+    assert_eq!(read_frame(&mut socket), (b'R', b"\0\0\0\x03".to_vec()));
+    socket
+}
+
+/// Sends the run's token on a socket [`at_the_token_prompt`] and reads through
+/// `ReadyForQuery`, or returns the refusal's label.
+fn present_token(run: &LimitedRun, socket: &mut TcpStream) -> Result<(), String> {
+    let mut password = BytesMut::new();
+    frontend::password_message(run.token.expose_secret().as_bytes(), &mut password).unwrap();
+    socket.write_all(&password).unwrap();
+    loop {
+        match read_frame(socket) {
+            (b'Z', _) => return Ok(()),
+            (b'E', fields) => return Err(refusal_label(&fields)),
+            _ => {}
+        }
+    }
+}
+
+/// An `ErrorResponse`'s SQLSTATE, with a label of this test's own instead of its message,
+/// which an upstream server may fill with anything.
+fn refusal_label(fields: &[u8]) -> String {
+    let field = |code: u8| {
+        fields
+            .split(|&byte| byte == 0)
+            .find_map(|field| field.strip_prefix(&[code]))
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .unwrap_or_default()
+    };
+    format!("{}{}", field(b'C'), descriptor_label(&field(b'M')))
+}
+
+/// Names the one failure these tests look for, without echoing the message.
+fn descriptor_label(message: &str) -> &'static str {
+    if message.contains("(os error 24)") {
+        " (the proxy ran out of descriptors)"
+    } else {
+        ""
+    }
 }
 
 fn idle_connections(run: &LimitedRun, count: usize) -> Vec<TcpStream> {
@@ -518,5 +582,31 @@ fn a_login_gets_through_when_idle_connections_take_every_descriptor() {
     let output = run.finish();
 
     assert_eq!(answers, [(); 5].map(|()| Ok("42".to_owned())));
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn two_logins_held_at_the_token_both_get_through_a_full_descriptor_table() {
+    let dir = project_with_reader("e2e-limits-two-dials");
+    let _sweeping = sweeping();
+    let run = LimitedRun::start(&dir, SESSIONS_LEAVE_ROOM_LIMIT);
+    let rt = runtime();
+    let _sessions = hold_sessions(&rt, &run, HELD_SESSIONS);
+
+    let _idle = fill_descriptors(&run);
+    // Each is accepted by closing the oldest idle socket, and nothing is queued after them,
+    // so no accept frees a descriptor for either one's dial.
+    let mut first = at_the_token_prompt(&run);
+    let mut second = at_the_token_prompt(&run);
+    let first_answer = present_token(&run, &mut first);
+    let open_after_first = run.open_descriptors();
+    let second_answer = present_token(&run, &mut second);
+    let output = run.finish();
+
+    assert_eq!(first_answer, Ok(()));
+    // The first login's session takes any descriptor left over, so the table is full.
+    assert_eq!(open_after_first, SESSIONS_LEAVE_ROOM_LIMIT as usize);
+    assert_eq!(second_answer, Ok(()));
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
 }
