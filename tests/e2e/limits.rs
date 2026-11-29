@@ -273,18 +273,6 @@ fn cpu_ticks_over_sample(run: &LimitedRun) -> u64 {
     run.cpu_ticks() - before
 }
 
-fn wait_for_descriptors(run: &LimitedRun, limit: usize) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while run.open_descriptors() < limit {
-        assert!(
-            Instant::now() < deadline,
-            "the run holds only {} of {limit} descriptors",
-            run.open_descriptors()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn role_count(login: &str) -> i64 {
     superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login)
 }
@@ -325,9 +313,8 @@ fn a_proxy_out_of_descriptors_stays_idle_and_logs_in_again_once_they_free() {
     let _sweeping = sweeping();
     let run = LimitedRun::start(&dir, 64);
 
-    // More than the 64 descriptors and fewer than the cap of 100, so the cap never acts.
-    let idle = idle_connections(&run, 80);
-    wait_for_descriptors(&run, 64);
+    // Fewer than the cap of 100 fit in 64 descriptors, so the cap never acts.
+    let idle = fill_descriptors(&run);
     let busy_ticks = cpu_ticks_over_sample(&run);
     drop(idle);
     let answer = select_42_through(&run);
@@ -346,8 +333,7 @@ fn a_run_whose_proxy_is_out_of_descriptors_still_drops_its_login() {
     let run = LimitedRun::start(&dir, 64);
     let login = run.login.clone();
 
-    let _idle = idle_connections(&run, 80);
-    wait_for_descriptors(&run, 64);
+    let _idle = fill_descriptors(&run);
     let output = run.finish();
 
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
