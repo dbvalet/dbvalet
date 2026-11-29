@@ -124,7 +124,7 @@ async fn roll_back_each(client: &Client, user: &str, gids: &[Vec<u8>]) -> Result
 }
 
 /// A FATAL or PANIC reply carries a SQLSTATE too, but the server closes the session after it.
-fn connection_lost(client: &Client, err: &tokio_postgres::Error) -> bool {
+pub(super) fn connection_lost(client: &Client, err: &tokio_postgres::Error) -> bool {
     client.is_closed()
         || err.as_db_error().is_none_or(|db| {
             matches!(
@@ -201,31 +201,9 @@ fn schemas_lacking_create(login: &str, group: &str) -> String {
     )
 }
 
-/// The gate before every write drop. It reads only what `REASSIGN OWNED` itself depends on, so a
-/// drop that needs no handover needs no other catalog, such as `pg_language`.
-fn count_schemas_lacking_create_sql() -> String {
-    format!(
-        "SELECT count(*) FROM ({}) AS needs",
-        schemas_lacking_create("$1", "$2")
-    )
-}
-
-/// Whether the drop needs [`schema_handover_sql`]. Only a count crosses the wire: on a SQL_ASCII
-/// database a schema the run named needn't be UTF-8, so its name stays on the server.
-pub(super) async fn needs_schema_handover(
-    client: &Client,
-    user: &str,
-    group: &str,
-) -> Result<bool, String> {
-    let schemas: i64 = client
-        .query_one(&count_schemas_lacking_create_sql(), &[&user, &group])
-        .await
-        .map_err(|err| describe_sql_error(&err))?
-        .get(0);
-    if schemas == 0 {
-        return Ok(false);
-    }
-    // Read only now, so a drop that needs no handover never needs access to pg_language.
+/// Before [`schema_handover_sql`], which only a write drop refused for a privilege runs, so a drop
+/// that needs no handover reads no catalog that the plain drop doesn't.
+pub(super) async fn require_plpgsql(client: &Client) -> Result<(), String> {
     let plpgsql: bool = client
         .query_one(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_language WHERE lanname = 'plpgsql')",
@@ -236,13 +214,13 @@ pub(super) async fn needs_schema_handover(
         .get(0);
     if !plpgsql {
         return Err(
-            "its group needs CREATE on a schema to take over what it created there, and dbvalet \
-             grants it with PL/pgSQL, which isn't installed in this database. A superuser can run \
-             CREATE EXTENSION plpgsql;"
+            "its drop was refused for lack of a privilege, such as its group's CREATE on a \
+             schema where the login created objects. dbvalet grants that with PL/pgSQL, which \
+             isn't installed in this database. A superuser can run CREATE EXTENSION plpgsql;"
                 .to_owned(),
         );
     }
-    Ok(true)
+    Ok(())
 }
 
 /// `REASSIGN OWNED BY user TO group`, run on the server by schema OID, so no schema name ever
@@ -417,16 +395,6 @@ mod tests {
             sql.contains("group_name pg_catalog.text := ''dbvalet_writer'';"),
             "{sql}"
         );
-    }
-
-    #[test]
-    fn the_gate_before_a_write_drop_counts_without_reading_pg_language() {
-        let sql = count_schemas_lacking_create_sql();
-        assert!(
-            sql.starts_with("SELECT count(*) FROM (SELECT n.oid,"),
-            "{sql}"
-        );
-        assert!(!sql.contains("pg_language"), "{sql}");
     }
 
     #[test]

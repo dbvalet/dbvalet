@@ -812,14 +812,25 @@ async fn execute_drop(
     reassign_to: Option<&str>,
 ) -> Result<bool, DropFailure> {
     teardown::roll_back_prepared(client, user).await?;
-    let hand_over_schemas = match reassign_to {
-        Some(group) => teardown::needs_schema_handover(client, user, group).await?,
-        None => false,
+    let plain = client
+        .batch_execute(&drop_login_sql(user, reassign_to, false))
+        .await;
+    // The failed batch was one implicit transaction, already rolled back, so the retry starts
+    // clean. Its error is dropped: the plain error can name a schema the run chose.
+    let result = match plain {
+        Err(err)
+            if reassign_to.is_some()
+                && err.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+                && !teardown::connection_lost(client, &err) =>
+        {
+            teardown::require_plpgsql(client).await?;
+            client
+                .batch_execute(&drop_login_sql(user, reassign_to, true))
+                .await
+        }
+        plain => plain,
     };
-    let Err(err) = client
-        .batch_execute(&drop_login_sql(user, reassign_to, hand_over_schemas))
-        .await
-    else {
+    let Err(err) = result else {
         return Ok(true);
     };
     let still_exists: bool = client
@@ -876,7 +887,7 @@ async fn end_sessions(client: &Client, user: &str, role_oid: Option<u32>) -> Res
 /// before PostgreSQL 16).
 ///
 /// With a group, `hand_over_schemas` runs `REASSIGN OWNED` as [`teardown::schema_handover_sql`],
-/// for a login whose objects sit where the group lacks CREATE. One simple query is one
+/// the retry for a login whose objects sit where the group lacks CREATE. One simple query is one
 /// transaction, so a failure anywhere leaves every owner and grant as it was.
 fn drop_login_sql(user: &str, reassign_to: Option<&str>, hand_over_schemas: bool) -> String {
     let login = quote_ident(user);

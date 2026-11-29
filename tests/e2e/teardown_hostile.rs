@@ -853,3 +853,107 @@ fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_d
     assert_eq!(schemas_owned_by_group_with_create, 1);
     assert_eq!(functions_owned_by_group, 1);
 }
+
+/// Drops every schema whose name starts with `prefix`, whatever the rest of its name holds.
+fn drop_schemas_starting_with(prefix: &str) {
+    superuser_sql(&format!(
+        "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, '{prefix}') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;"
+    ));
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_names_its_groups_schema_with_its_token_is_torn_down_without_printing_it() {
+    drop_schemas_starting_with("e2e_td_leak_");
+    let dir = project_with_writer("e2e-td-leak", "CREATEROLE");
+    superuser_sql("GRANT CREATE ON DATABASE postgres TO e2e_td_leak_group;");
+
+    // The plain REASSIGN OWNED fails naming the schema, which carries the token and an escape.
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; echo token=$PGPASSWORD; psql -v ON_ERROR_STOP=1 -qAtX <<SQL
+ALTER SCHEMA e2e_td_leak_group RENAME TO \"e2e_td_leak_\x1b[31m_$PGPASSWORD\";
+CREATE FUNCTION \"e2e_td_leak_\x1b[31m_$PGPASSWORD\".f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+REVOKE CREATE ON SCHEMA \"e2e_td_leak_\x1b[31m_$PGPASSWORD\" FROM e2e_td_leak_group;
+SQL",
+    );
+    let functions_owned_by_group = superuser_count(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE starts_with(n.nspname::text, 'e2e_td_leak_') AND p.proowner = to_regrole($1)",
+        "e2e_td_leak_group",
+    );
+    drop_schemas_starting_with("e2e_td_leak_");
+    superuser_sql("REVOKE CREATE ON DATABASE postgres FROM e2e_td_leak_group;");
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    let token = printed(&stdout, "token");
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr:?}");
+    assert!(!stderr.contains(token), "stderr: {stderr:?}");
+    assert!(!stderr.contains('\x1b'), "stderr: {stderr:?}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(functions_owned_by_group, 1);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_is_torn_down_where_the_operator_closed_pg_conversion() {
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        "e2e_td_noconv_db",
+    ) == 0
+    {
+        superuser_sql("CREATE DATABASE e2e_td_noconv_db;");
+    }
+    let noconv_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_noconv_db";
+    // Catalog grants are per database, so the other tests' databases keep theirs.
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(noconv_db_url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("REVOKE SELECT ON pg_catalog.pg_conversion FROM PUBLIC;")
+            .await
+            .unwrap();
+    });
+    create_reader_group();
+    superuser_sql(
+        "DROP ROLE IF EXISTS e2e_td_noconv;
+         DROP ROLE IF EXISTS e2e_td_noconv_group;
+         CREATE ROLE e2e_td_noconv LOGIN CREATEROLE PASSWORD 'pw-e2e-td-noconv-admin';
+         GRANT dbvalet_reader TO e2e_td_noconv WITH ADMIN OPTION;
+         CREATE ROLE e2e_td_noconv_group NOLOGIN;
+         GRANT e2e_td_noconv_group TO e2e_td_noconv WITH ADMIN OPTION;",
+    );
+    let stored = login(
+        "e2e-td-noconv",
+        "postgresql://e2e_td_noconv:pw-e2e-td-noconv-admin@localhost:5432/e2e_td_noconv_db",
+    );
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-td-noconv");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        "[databases.e2e-td-noconv.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
+         writer = { member_of = \"e2e_td_noconv_group\", read_only = false }\n",
+    )
+    .unwrap();
+
+    // The run creates nothing, so its drop needs no schema handover and no catalog read.
+    let out = run_as(&dir, "writer", "echo login=$PGUSER");
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+}
