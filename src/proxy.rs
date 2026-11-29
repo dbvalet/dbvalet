@@ -244,7 +244,96 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for LeaseStream<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use postgres_protocol::message::frontend;
+    use tokio::io::AsyncReadExt;
+
+    use super::client::CancelKey;
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_reusing_a_held_cancel_key_is_refused_before_the_client_sees_it() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let access = Access {
+            token: SecretString::from("run-token"),
+            endpoint: Endpoint::new(
+                "127.0.0.1".to_owned(),
+                upstream.local_addr().unwrap().port(),
+                "postgres".to_owned(),
+                true,
+            )
+            .unwrap(),
+            tls: None,
+            login: UpstreamLogin::new("login".to_owned(), SecretString::from("unused-password")),
+            sql_log: None,
+            deadline: AccessDeadline::after(Duration::from_secs(60)),
+            cancel_targets: Mutex::default(),
+        };
+        let key = CancelKey::parse(b"\0\0\x30\x39\xde\xad\xbe\xef").unwrap();
+        let first_server = "[::1]:5432".parse().unwrap();
+        access
+            .cancel_targets
+            .lock()
+            .unwrap()
+            .insert(key.clone(), first_server);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut proxy_end, _) = listener.accept().await.unwrap();
+        let second_server = async {
+            let (mut server, _) = upstream.accept().await.unwrap();
+            let len = server.read_u32().await.unwrap();
+            server
+                .read_exact(&mut vec![0; len as usize - 4])
+                .await
+                .unwrap();
+            server
+                .write_all(
+                    b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\x30\x39\xde\xad\xbe\xefZ\0\0\0\x05I",
+                )
+                .await
+                .unwrap();
+            server
+        };
+        let session = async {
+            let mut out = BytesMut::new();
+            frontend::startup_message([("user", "agent"), ("database", "app")], &mut out).unwrap();
+            frontend::password_message(b"run-token", &mut out).unwrap();
+            client.write_all(&out).await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            received
+        };
+        let proxy = async move {
+            let relayed = relay(&mut proxy_end, &access).await;
+            relayed.map(|()| access)
+        };
+
+        let (_server, received, relayed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(second_server, session, proxy)
+        })
+        .await
+        .unwrap();
+
+        let (asked_for_password, refusal) =
+            received.split_at(AUTHENTICATION_CLEARTEXT_PASSWORD.len());
+        assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+        assert_eq!(refusal.first(), Some(&ERROR_RESPONSE_TAG), "{received:?}");
+        assert!(
+            !received
+                .windows(4)
+                .any(|window| window == b"\xde\xad\xbe\xef"),
+            "the client got the secret key: {received:?}"
+        );
+        let access = relayed.unwrap();
+        assert_eq!(
+            access.cancel_targets.lock().unwrap().get(&key),
+            Some(&first_server)
+        );
+    }
 
     #[tokio::test]
     async fn an_expired_proxy_connection_cannot_write_to_its_peer() {

@@ -59,7 +59,8 @@ type UpstreamStream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
 
 /// Starts an upstream session as the temporary login with the client's parameters, except
 /// `user` and `database`. Returns it after `AuthenticationOk`, with the bytes read past it
-/// up to its `BackendKeyData`, and keeps it cancellable while the third value lives.
+/// up to its `BackendKeyData`, and keeps it cancellable while the third value lives. Refuses
+/// a session whose cancel key another live session holds, before the client sees that key.
 pub(super) async fn connect_upstream<'a>(
     access: &'a Access,
     client_parameters: &[(String, String)],
@@ -135,7 +136,11 @@ pub(super) async fn connect_upstream<'a>(
                 }
                 let cancellable = read_backend_key(&mut server, &mut unread)
                     .await?
-                    .and_then(|key| register_cancel_target(&access.cancel_targets, key, address));
+                    .map(|key| {
+                        register_cancel_target(&access.cancel_targets, key, address)
+                            .ok_or_else(shared_cancel_key)
+                    })
+                    .transpose()?;
                 return Ok((server, unread, cancellable));
             }
             backend::Message::AuthenticationSasl(_) | backend::Message::AuthenticationOk => {
@@ -182,8 +187,8 @@ pub(super) async fn forward_cancel(
     Ok(())
 }
 
-/// Records where `key`'s session runs. A key another live session already holds (possible
-/// only from a second server) stays with that session, and this one isn't cancellable.
+/// Records where `key`'s session runs. `None` when another live session already holds the
+/// key (possible only from a second server): it stays with that session.
 fn register_cancel_target(
     targets: &CancelTargets,
     key: CancelKey,
@@ -361,6 +366,14 @@ fn failed(err: io::Error) -> UpstreamRefusal {
     UpstreamRefusal::Failed(format!("the connection to the database failed: {err}"))
 }
 
+fn shared_cancel_key() -> UpstreamRefusal {
+    UpstreamRefusal::Failed(
+        "the database gave this session the cancel key of another session through this proxy, \
+         so a cancel could reach the wrong server; connect again"
+            .to_owned(),
+    )
+}
+
 fn out_of_order() -> UpstreamRefusal {
     UpstreamRefusal::Failed("the database sent its SCRAM messages out of order".to_owned())
 }
@@ -369,8 +382,12 @@ fn out_of_order() -> UpstreamRefusal {
 mod tests {
     use std::sync::Arc;
 
+    use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+    use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
     use secrecy::SecretString;
-    use tokio_rustls::TlsConnector;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     use super::super::UpstreamTls;
     use super::*;
@@ -558,22 +575,13 @@ mod tests {
         assert!(targets.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn a_cancel_for_a_tls_upstream_that_refuses_tls_sends_only_its_ssl_request() {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
+    /// A proxy whose upstream is `localhost` at `port`, verified against the system roots.
+    fn tls_access(port: u16) -> Access {
         let config = tls::client_config(&TrustRoot::System).unwrap();
-        let access = Access {
+        Access {
             token: SecretString::from("unused-token"),
-            endpoint: Endpoint::new(
-                "localhost".to_owned(),
-                address.port(),
-                "postgres".to_owned(),
-                false,
-            )
-            .unwrap(),
+            endpoint: Endpoint::new("localhost".to_owned(), port, "postgres".to_owned(), false)
+                .unwrap(),
             tls: Some(UpstreamTls {
                 connector: TlsConnector::from(Arc::new(config)),
                 server_name: tls::server_name("localhost").unwrap(),
@@ -582,7 +590,95 @@ mod tests {
             sql_log: None,
             deadline: AccessDeadline::after(LOOPBACK_TIMEOUT),
             cancel_targets: Mutex::default(),
+        }
+    }
+
+    /// Signs with zeros. Enough for a test server whose certificate the client rejects,
+    /// since the client checks the certificate before the handshake signature.
+    #[derive(Debug)]
+    struct ZeroSigner;
+
+    impl SigningKey for ZeroSigner {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            offered
+                .contains(&SignatureScheme::ECDSA_NISTP256_SHA256)
+                .then(|| Box::new(ZeroSigner) as Box<dyn Signer>)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            SignatureAlgorithm::ECDSA
+        }
+    }
+
+    impl Signer for ZeroSigner {
+        fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+            Ok(vec![0; 64])
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            SignatureScheme::ECDSA_NISTP256_SHA256
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_for_a_tls_upstream_with_an_untrusted_certificate_sends_no_cancel_request() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let access = tls_access(address.port());
+        let key = CancelKey::parse(b"\0\0\x30\x39\xde\xad\xbe\xef").unwrap();
+        let _cancellable = register_cancel_target(&access.cancel_targets, key.clone(), address);
+        // A test CA's own certificate, which no system trust store holds.
+        let untrusted =
+            CertificateDer::pem_slice_iter(include_bytes!("../../tests/fixtures/two-test-cas.pem"))
+                .next()
+                .unwrap()
+                .unwrap();
+        let server_config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(CertifiedKey::new(
+            vec![untrusted],
+            Arc::new(ZeroSigner),
+        ))));
+        let untrusted_server = async {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8];
+            server.read_exact(&mut request).await.unwrap();
+            server.write_all(b"S").await.unwrap();
+            let mut tls = TlsAcceptor::from(Arc::new(server_config))
+                .accept(server)
+                .await
+                .ok()?;
+            let mut received = Vec::new();
+            tls.read_to_end(&mut received).await.ok()?;
+            Some(received)
         };
+
+        let (forwarded, received) = tokio::time::timeout(LOOPBACK_TIMEOUT, async {
+            tokio::join!(forward_cancel(&access, &key), untrusted_server)
+        })
+        .await
+        .unwrap();
+
+        let Err(UpstreamRefusal::Failed(reason)) = forwarded else {
+            panic!("the cancel didn't fail on the certificate");
+        };
+        assert!(reason.contains("certificate"), "{reason}");
+        assert_eq!(received, None, "the server got a TLS session");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_for_a_tls_upstream_that_refuses_tls_sends_only_its_ssl_request() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let access = tls_access(address.port());
         let key = CancelKey::parse(b"\0\0\x30\x39\xde\xad\xbe\xef").unwrap();
         let _cancellable = register_cancel_target(&access.cancel_targets, key.clone(), address);
         let refusing_server = async {

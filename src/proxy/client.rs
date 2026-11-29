@@ -103,9 +103,10 @@ pub(super) async fn read_startup(client: &mut TcpStream) -> io::Result<Startup> 
         if !(8..=MAX_STARTUP_PACKET_LEN).contains(&len) {
             return Err(invalid_data("a startup packet has an invalid length"));
         }
-        let mut packet = vec![0; len - 4];
-        client.read_exact(&mut packet).await?;
-        let (code, rest) = packet.split_at(4);
+        // A cancel request carries a secret key, so the packet is zeroized when dropped.
+        let mut packet: SecretSlice<u8> = vec![0; len - 4].into();
+        client.read_exact(packet.expose_secret_mut()).await?;
+        let (code, rest) = packet.expose_secret().split_at(4);
         match u32::from_be_bytes([code[0], code[1], code[2], code[3]]) {
             SSL_REQUEST_CODE | GSSENC_REQUEST_CODE if len == ENCRYPTION_REQUEST_LEN => {
                 client.write_all(b"N").await?;
