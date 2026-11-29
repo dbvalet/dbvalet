@@ -30,7 +30,7 @@ use connect::{connect, connect_with_cancel_tls};
 pub use doctor::{Check, doctor};
 use group_role::{AdminGrants, GroupRoleStatus, inspect_group_role, read_admin_grants};
 pub use init::{InitError, InitReport, init};
-use teardown::{DropFailure, SchemaHandover};
+use teardown::DropFailure;
 
 /// For the whole admin connection: TCP, startup, authentication and its first setting.
 const ADMIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -812,12 +812,12 @@ async fn execute_drop(
     reassign_to: Option<&str>,
 ) -> Result<bool, DropFailure> {
     teardown::roll_back_prepared(client, user).await?;
-    let handover = match reassign_to {
-        Some(group) => teardown::schema_handover(client, user, group).await?,
-        None => SchemaHandover::default(),
+    let hand_over_schemas = match reassign_to {
+        Some(group) => teardown::needs_schema_handover(client, user, group).await?,
+        None => false,
     };
     let Err(err) = client
-        .batch_execute(&drop_login_sql(user, reassign_to, &handover))
+        .batch_execute(&drop_login_sql(user, reassign_to, hand_over_schemas))
         .await
     else {
         return Ok(true);
@@ -875,12 +875,10 @@ async fn end_sessions(client: &Client, user: &str, role_oid: Option<u32>) -> Res
 /// dropped, including anything created despite read-only defaults (such as large objects
 /// before PostgreSQL 16).
 ///
-/// With a group, the login's own schemas in `handover` go to the group first, which needs only
-/// what `REASSIGN OWNED` already needed to hand them over: SET on the group, checked before a
-/// write run, and CREATE on the database. The group holds CREATE on the `open` schemas only
-/// while `REASSIGN OWNED` runs. One simple query is one transaction, so a failure anywhere
-/// leaves every owner and grant as it was.
-fn drop_login_sql(user: &str, reassign_to: Option<&str>, handover: &SchemaHandover) -> String {
+/// With a group, `hand_over_schemas` runs `REASSIGN OWNED` as [`teardown::schema_handover_sql`],
+/// for a login whose objects sit where the group lacks CREATE. One simple query is one
+/// transaction, so a failure anywhere leaves every owner and grant as it was.
+fn drop_login_sql(user: &str, reassign_to: Option<&str>, hand_over_schemas: bool) -> String {
     let login = quote_ident(user);
     match reassign_to {
         None => format!(
@@ -888,35 +886,14 @@ fn drop_login_sql(user: &str, reassign_to: Option<&str>, handover: &SchemaHandov
              DROP ROLE {login};"
         ),
         Some(group) => {
-            let group = quote_ident(group);
-            let take_overs: String = handover
-                .take_over
-                .iter()
-                .map(|schema| format!("ALTER SCHEMA {} OWNER TO {group};\n", quote_ident(schema)))
-                .collect();
-            let grants: String = handover
-                .open
-                .iter()
-                .map(|schema| {
-                    format!(
-                        "GRANT CREATE ON SCHEMA {} TO {group};\n",
-                        quote_ident(schema)
-                    )
-                })
-                .collect();
-            let revokes: String = handover
-                .open
-                .iter()
-                .map(|schema| {
-                    format!(
-                        "REVOKE CREATE ON SCHEMA {} FROM {group};\n",
-                        quote_ident(schema)
-                    )
-                })
-                .collect();
+            let reassign = if hand_over_schemas {
+                teardown::schema_handover_sql(user, group)
+            } else {
+                format!("REASSIGN OWNED BY {login} TO {}", quote_ident(group))
+            };
             format!(
-                "{take_overs}{grants}REASSIGN OWNED BY {login} TO {group};
-                 {revokes}DROP OWNED BY {login};
+                "{reassign};
+                 DROP OWNED BY {login};
                  DROP ROLE {login};"
             )
         }
@@ -1011,7 +988,7 @@ mod tests {
 
     #[test]
     fn dropping_a_read_only_login_skips_reassign_owned() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, &SchemaHandover::default());
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, false);
         assert!(!sql.contains("REASSIGN OWNED"), "{sql}");
         assert!(
             sql.contains("DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";"),
@@ -1025,11 +1002,7 @@ mod tests {
 
     #[test]
     fn dropping_a_writable_login_reassigns_owned_objects_to_its_group() {
-        let sql = drop_login_sql(
-            "dbvalet_aaaaaaaaaaaaaaaa",
-            Some("dbvalet_writer"),
-            &SchemaHandover::default(),
-        );
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), false);
         assert!(
             sql.contains("REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\";"),
             "{sql}"
@@ -1046,29 +1019,17 @@ mod tests {
     }
 
     #[test]
-    fn a_writable_login_hands_over_its_schemas_and_opens_others_only_around_reassign_owned() {
-        let sql = drop_login_sql(
-            "dbvalet_aaaaaaaaaaaaaaaa",
-            Some("dbvalet_writer"),
-            &SchemaHandover {
-                take_over: vec!["mine".to_owned()],
-                open: vec!["app".to_owned(), "odd\"name".to_owned()],
-            },
-        );
-        let statements: Vec<&str> = sql.split(';').map(str::trim).collect();
-        assert_eq!(
-            statements,
-            [
-                "ALTER SCHEMA \"mine\" OWNER TO \"dbvalet_writer\"",
-                "GRANT CREATE ON SCHEMA \"app\" TO \"dbvalet_writer\"",
-                "GRANT CREATE ON SCHEMA \"odd\"\"name\" TO \"dbvalet_writer\"",
-                "REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\"",
-                "REVOKE CREATE ON SCHEMA \"app\" FROM \"dbvalet_writer\"",
-                "REVOKE CREATE ON SCHEMA \"odd\"\"name\" FROM \"dbvalet_writer\"",
-                "DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\"",
-                "DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\"",
-                "",
-            ]
+    fn a_writable_login_with_objects_where_its_group_lacks_create_is_handed_over_on_the_server() {
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), true);
+        assert!(sql.starts_with("DO LANGUAGE plpgsql '"), "{sql}");
+        assert!(!sql.contains("\nREASSIGN OWNED BY"), "{sql}");
+        assert!(
+            sql.ends_with(
+                "';
+                 DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";
+                 DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\";"
+            ),
+            "{sql}"
         );
     }
 }

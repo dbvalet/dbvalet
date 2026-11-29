@@ -1,6 +1,7 @@
 //! What a run can leave behind that stops `REASSIGN OWNED` or `DROP ROLE`, cleared before the
 //! drop: prepared transactions holding locks, and schemas whose CREATE the group lacks.
 
+use postgres_protocol::escape::escape_literal;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
@@ -92,28 +93,41 @@ pub(super) async fn roll_back_prepared(client: &Client, user: &str) -> Result<()
     Ok(rolled_back?)
 }
 
+/// Tries every gid, so one that fails doesn't keep the others' locks, and reports the first
+/// failure. Stops once the connection has gone.
 async fn roll_back_each(client: &Client, user: &str, gids: &[Vec<u8>]) -> Result<(), String> {
+    let mut first_failure = None;
     for gid in gids {
         // One statement per query: ROLLBACK PREPARED refuses to run inside a transaction block.
-        match client.batch_execute(&rollback_prepared_sql(gid)).await {
-            Ok(()) => {}
-            // Someone else finished it after it was listed.
-            Err(err) if err.code() == Some(&SqlState::UNDEFINED_OBJECT) => {}
-            // The server's message can quote the gid, which the run chose, so only its code.
-            Err(err) => {
-                let failure = match err.code() {
-                    Some(code) => format!("SQLSTATE {}", code.code()),
-                    None => "the connection to PostgreSQL ended".to_owned(),
-                };
-                return Err(format!(
-                    "couldn't roll back one of its prepared transactions ({failure}). A superuser \
-                     can list them with {}",
-                    list_prepared_sql(user)
-                ));
+        let Err(err) = client.batch_execute(&rollback_prepared_sql(gid)).await else {
+            continue;
+        };
+        if let Some(failure) = rollback_failure(err.code()) {
+            first_failure.get_or_insert(failure);
+            if err.code().is_none() {
+                break;
             }
         }
     }
-    Ok(())
+    match first_failure {
+        None => Ok(()),
+        Some(failure) => Err(format!(
+            "couldn't roll back one of its prepared transactions ({failure}). A superuser can \
+             list them with {}",
+            list_prepared_sql(user)
+        )),
+    }
+}
+
+/// What a failed rollback says, by its SQLSTATE alone: the server's message can quote the gid,
+/// which the run chose. None when the transaction was already gone, finished by someone else
+/// after it was listed.
+fn rollback_failure(code: Option<&SqlState>) -> Option<String> {
+    match code {
+        Some(&SqlState::UNDEFINED_OBJECT) => None,
+        Some(code) => Some(format!("SQLSTATE {}", code.code())),
+        None => Some("the connection to PostgreSQL ended".to_owned()),
+    }
 }
 
 /// The run chose `gid`. Spelling every byte as an escape keeps the literal plain ASCII, reads
@@ -134,94 +148,136 @@ fn list_prepared_sql(user: &str) -> String {
 /// Schemas holding the login's objects that `REASSIGN OWNED` hands over only if the new owner
 /// has CREATE on their schema (every catalog it reassigns with a namespace, except relations
 /// and types), where the group lacks that CREATE. Superusers skip that check, so get no rows.
-/// Then: whether the login owns the schema, whether the login has CREATE there, and whether the
-/// admin can grant it.
-const SCHEMAS_LACKING_CREATE: &str = "
-    SELECT n.nspname::text,
-           n.nspowner = login.oid,
-           has_schema_privilege(login.oid, n.oid, 'CREATE'),
-           has_schema_privilege(n.oid, 'CREATE WITH GRANT OPTION')
-    FROM pg_namespace n
-    JOIN pg_roles login ON login.rolname = $1
-    JOIN pg_roles grp ON grp.rolname = $2
-    WHERE NOT current_setting('is_superuser')::bool
-      AND NOT has_schema_privilege(grp.oid, n.oid, 'CREATE')
-      AND (
-            EXISTS (SELECT FROM pg_proc
-                    WHERE pronamespace = n.oid AND proowner = login.oid)
-         OR EXISTS (SELECT FROM pg_operator
-                    WHERE oprnamespace = n.oid AND oprowner = login.oid)
-         OR EXISTS (SELECT FROM pg_conversion
-                    WHERE connamespace = n.oid AND conowner = login.oid)
-         OR EXISTS (SELECT FROM pg_collation
-                    WHERE collnamespace = n.oid AND collowner = login.oid)
-         OR EXISTS (SELECT FROM pg_opclass
-                    WHERE opcnamespace = n.oid AND opcowner = login.oid)
-         OR EXISTS (SELECT FROM pg_opfamily
-                    WHERE opfnamespace = n.oid AND opfowner = login.oid)
-         OR EXISTS (SELECT FROM pg_ts_config
-                    WHERE cfgnamespace = n.oid AND cfgowner = login.oid)
-         OR EXISTS (SELECT FROM pg_ts_dict
-                    WHERE dictnamespace = n.oid AND dictowner = login.oid)
-         OR EXISTS (SELECT FROM pg_statistic_ext
-                    WHERE stxnamespace = n.oid AND stxowner = login.oid)
-      )
-    ORDER BY 1";
-
-/// What the group needs, within the drop's transaction, to take over the login's objects.
-#[derive(Debug, Default)]
-pub(super) struct SchemaHandover {
-    /// The login's own schemas, given to the group before anything in them. The owner's
-    /// privileges move with ownership, so the group gets the CREATE the login kept.
-    pub(super) take_over: Vec<String>,
-    /// Schemas the group still lacks CREATE on, which it holds only while `REASSIGN OWNED` runs.
-    pub(super) open: Vec<String>,
+/// Besides the schema, it gives whether the login owns it, whether the login has CREATE there,
+/// and whether the admin can grant it. `login` and `group` are SQL expressions for the role
+/// names. Only `pg_catalog` is on the search path, which also settles the operators.
+fn schemas_lacking_create(login: &str, group: &str) -> String {
+    format!(
+        "SELECT n.oid,
+                n.nspname,
+                n.nspowner = login.oid AS owned_by_login,
+                pg_catalog.has_schema_privilege(login.oid, n.oid, 'CREATE') AS login_can_create,
+                pg_catalog.has_schema_privilege(n.oid, 'CREATE WITH GRANT OPTION') AS grantable
+         FROM pg_catalog.pg_namespace n
+         JOIN pg_catalog.pg_roles login ON login.rolname = {login}
+         JOIN pg_catalog.pg_roles grp ON grp.rolname = {group}
+         WHERE NOT pg_catalog.current_setting('is_superuser')::pg_catalog.bool
+           AND NOT pg_catalog.has_schema_privilege(grp.oid, n.oid, 'CREATE')
+           AND (
+                 EXISTS (SELECT FROM pg_catalog.pg_proc
+                         WHERE pronamespace = n.oid AND proowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_operator
+                         WHERE oprnamespace = n.oid AND oprowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_conversion
+                         WHERE connamespace = n.oid AND conowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_collation
+                         WHERE collnamespace = n.oid AND collowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_opclass
+                         WHERE opcnamespace = n.oid AND opcowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_opfamily
+                         WHERE opfnamespace = n.oid AND opfowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_ts_config
+                         WHERE cfgnamespace = n.oid AND cfgowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_ts_dict
+                         WHERE dictnamespace = n.oid AND dictowner = login.oid)
+              OR EXISTS (SELECT FROM pg_catalog.pg_statistic_ext
+                         WHERE stxnamespace = n.oid AND stxowner = login.oid)
+           )"
+    )
 }
 
-/// Fails, naming them, if the admin can't grant CREATE on a schema the group needs it on.
-pub(super) async fn schema_handover(
+/// Whether the drop needs [`schema_handover_sql`]. Only a count crosses the wire: on a SQL_ASCII
+/// database a schema the run named needn't be UTF-8, so its name stays on the server.
+pub(super) async fn needs_schema_handover(
     client: &Client,
     user: &str,
     group: &str,
-) -> Result<SchemaHandover, String> {
-    let rows = client
-        .query(SCHEMAS_LACKING_CREATE, &[&user, &group])
+) -> Result<bool, String> {
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT count(*),
+                        EXISTS (SELECT FROM pg_catalog.pg_language WHERE lanname = 'plpgsql')
+                 FROM ({}) AS needs",
+                schemas_lacking_create("$1", "$2")
+            ),
+            &[&user, &group],
+        )
         .await
         .map_err(|err| describe_sql_error(&err))?;
-    let mut handover = SchemaHandover::default();
-    let mut refused = Vec::new();
-    for row in rows {
-        let schema: String = row.try_get(0).map_err(|_| {
-            "a schema holding its objects has a name that isn't UTF-8, so dbvalet can't name it \
-             in SQL"
-                .to_owned()
-        })?;
-        let (owned_by_login, login_can_create, grantable): (bool, bool, bool) =
-            (row.get(1), row.get(2), row.get(3));
-        if owned_by_login {
-            handover.take_over.push(schema.clone());
-            if login_can_create {
-                continue;
-            }
-        }
-        if grantable {
-            handover.open.push(schema);
-        } else {
-            refused.push(quote_ident(&schema));
-        }
+    let (schemas, plpgsql): (i64, bool) = (row.get(0), row.get(1));
+    if schemas > 0 && !plpgsql {
+        return Err(
+            "its group needs CREATE on a schema to take over what it created there, and dbvalet \
+             grants it with PL/pgSQL, which isn't installed in this database. A superuser can run \
+             CREATE EXTENSION plpgsql;"
+                .to_owned(),
+        );
     }
-    if refused.is_empty() {
-        return Ok(handover);
-    }
-    let login = quote_ident(user);
-    let group = quote_ident(group);
-    Err(format!(
-        "its group {group} lacks CREATE on schema {}, which it needs to take over the login's \
-         functions or similar objects there, and the admin can't grant it. A superuser can hand \
-         them over and drop the login in this database with: REASSIGN OWNED BY {login} TO \
-         {group}; DROP OWNED BY {login}; DROP ROLE {login};",
-        refused.join(", ")
-    ))
+    Ok(schemas > 0)
+}
+
+/// `REASSIGN OWNED BY user TO group`, run on the server by schema OID, so no schema name ever
+/// crosses the wire. Within the drop's transaction it first gives the group the login's own
+/// schemas, so the owner's privileges, CREATE included, move with them. ALTER SCHEMA ... OWNER
+/// needs only what REASSIGN OWNED already needed to hand them over: SET on the group, checked
+/// before a write run, and CREATE on the database. Where the group still lacks CREATE, it holds
+/// CREATE only while REASSIGN OWNED runs. If the admin can't grant it somewhere, the block fails,
+/// naming those schemas and the SQL a superuser can run instead.
+pub(super) fn schema_handover_sql(user: &str, group: &str) -> String {
+    let superuser_fix = format!(
+        "REASSIGN OWNED BY {login} TO {group}; DROP OWNED BY {login}; DROP ROLE {login};",
+        login = quote_ident(user),
+        group = quote_ident(group),
+    );
+    let body = format!(
+        "DECLARE
+             login_name pg_catalog.text := {login};
+             group_name pg_catalog.text := {group};
+             superuser_fix pg_catalog.text := {superuser_fix};
+             lacking record;
+             opened pg_catalog.oid[] := '{{}}';
+             refused pg_catalog.text[] := '{{}}';
+             schema_oid pg_catalog.oid;
+         BEGIN
+             PERFORM pg_catalog.set_config('search_path', 'pg_catalog', true);
+             FOR lacking IN {lacking} LOOP
+                 IF lacking.owned_by_login THEN
+                     EXECUTE pg_catalog.format('ALTER SCHEMA %I OWNER TO %I',
+                                               lacking.nspname, group_name);
+                     CONTINUE WHEN lacking.login_can_create;
+                 END IF;
+                 IF lacking.grantable THEN
+                     EXECUTE pg_catalog.format('GRANT CREATE ON SCHEMA %I TO %I',
+                                               lacking.nspname, group_name);
+                     opened := opened || lacking.oid;
+                 ELSE
+                     refused := refused || pg_catalog.format('%I', lacking.nspname);
+                 END IF;
+             END LOOP;
+             IF pg_catalog.cardinality(refused) > 0 THEN
+                 RAISE EXCEPTION USING
+                     ERRCODE = 'insufficient_privilege',
+                     MESSAGE = pg_catalog.format(
+                         'its group %I lacks CREATE on schema %s, which it needs to take over '
+                         'the login''s functions or similar objects there, and the admin can''t '
+                         'grant it. A superuser can hand them over and drop the login in this '
+                         'database with: %s',
+                         group_name, pg_catalog.array_to_string(refused, ', '), superuser_fix);
+             END IF;
+             EXECUTE pg_catalog.format('REASSIGN OWNED BY %I TO %I', login_name, group_name);
+             FOREACH schema_oid IN ARRAY opened LOOP
+                 EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA %I FROM %I',
+                     (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = schema_oid),
+                     group_name);
+             END LOOP;
+         END",
+        login = escape_literal(user),
+        group = escape_literal(group),
+        superuser_fix = escape_literal(&superuser_fix),
+        lacking = schemas_lacking_create("login_name", "group_name"),
+    );
+    format!("DO LANGUAGE plpgsql {}", escape_literal(&body))
 }
 
 /// After a drop failed: the databases where the login still has prepared transactions. One in
@@ -285,6 +341,50 @@ mod tests {
         assert_eq!(
             rollback_prepared_sql(&[0xc3, 0xa9, 0xff]),
             "ROLLBACK PREPARED E'\\xc3\\xa9\\xff'"
+        );
+    }
+
+    #[test]
+    fn a_rollback_of_a_transaction_already_gone_is_not_a_failure() {
+        assert_eq!(rollback_failure(Some(&SqlState::UNDEFINED_OBJECT)), None);
+    }
+
+    #[test]
+    fn a_failed_rollback_is_described_by_its_sqlstate_alone() {
+        assert_eq!(
+            rollback_failure(Some(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE)),
+            Some("SQLSTATE 55000".to_owned())
+        );
+        assert_eq!(
+            rollback_failure(None),
+            Some("the connection to PostgreSQL ended".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_handover_pins_the_search_path_then_takes_over_grants_reassigns_and_revokes() {
+        let sql = schema_handover_sql("dbvalet_aaaaaaaaaaaaaaaa", "dbvalet_writer");
+        let order: Vec<usize> = [
+            "set_config(''search_path'', ''pg_catalog'', true)",
+            "ALTER SCHEMA %I OWNER TO %I",
+            "GRANT CREATE ON SCHEMA %I TO %I",
+            "REASSIGN OWNED BY %I TO %I",
+            "REVOKE CREATE ON SCHEMA %I FROM %I",
+        ]
+        .iter()
+        .map(|step| {
+            sql.find(step)
+                .unwrap_or_else(|| panic!("{step} missing: {sql}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{order:?}: {sql}");
+        assert!(
+            sql.contains("login_name pg_catalog.text := ''dbvalet_aaaaaaaaaaaaaaaa'';"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("group_name pg_catalog.text := ''dbvalet_writer'';"),
+            "{sql}"
         );
     }
 

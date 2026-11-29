@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Once;
 use std::time::Duration;
 
 use crate::support::{
@@ -87,6 +88,46 @@ fn create_grants_to_group(schema_and_group: &str) -> i64 {
          WHERE n.nspname = $1 AND a.grantee = to_regrole($1) AND a.privilege_type = 'CREATE'",
         schema_and_group,
     )
+}
+
+const SQL_ASCII_DB_URL: &str = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_ascii_db";
+
+/// A database that stores text bytes as they come, so a run can give names that aren't UTF-8.
+/// Tests running in parallel share it.
+fn create_sql_ascii_database() {
+    static CREATED: Once = Once::new();
+    CREATED.call_once(|| {
+        superuser_sql(
+            "CREATE DATABASE e2e_td_ascii_db ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'
+                 TEMPLATE template0;",
+        );
+    });
+}
+
+/// Notices are muted: one naming a schema that isn't UTF-8, such as DROP SCHEMA ... CASCADE's
+/// list of what it dropped, can't be sent to this UTF-8 client.
+fn sql_ascii_superuser_sql(sql: &str) {
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(SQL_ASCII_DB_URL, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("SET client_min_messages = warning")
+            .await
+            .unwrap();
+        client.batch_execute(sql).await.unwrap();
+    });
+}
+
+fn sql_ascii_superuser_count(sql: &str, name: &str) -> i64 {
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(SQL_ASCII_DB_URL, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client.query_one(sql, &[&name]).await.unwrap().get(0)
+    })
 }
 
 fn assert_prepared_transactions_enabled() {
@@ -306,7 +347,7 @@ fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_names_the_s
     assert_eq!(left_behind, 1);
     assert!(stderr.contains("dbvalet:"), "stderr: {stderr}");
     assert!(
-        stderr.contains("\"e2e_td_third_schema\""),
+        stderr.contains("lacks CREATE on schema e2e_td_third_schema,"),
         "stderr: {stderr}"
     );
     assert!(
@@ -663,16 +704,7 @@ SQL"
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn a_prepared_transaction_whose_gid_isnt_utf8_on_a_sql_ascii_database_is_rolled_back() {
     assert_prepared_transactions_enabled();
-    if superuser_count(
-        "SELECT count(*) FROM pg_database WHERE datname = $1",
-        "e2e_td_ascii_db",
-    ) == 0
-    {
-        superuser_sql(
-            "CREATE DATABASE e2e_td_ascii_db ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'
-                 TEMPLATE template0;",
-        );
-    }
+    create_sql_ascii_database();
     create_reader_group();
     superuser_sql(
         "DROP ROLE IF EXISTS e2e_td_ascii;
@@ -710,12 +742,10 @@ psql -qAtXc \"SELECT 'prepared=' || count(*) FROM pg_prepared_xacts \
     );
     if left_prepared > 0 {
         runtime().block_on(async {
-            let (client, connection) = tokio_postgres::connect(
-                "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_ascii_db",
-                tokio_postgres::NoTls,
-            )
-            .await
-            .unwrap();
+            let (client, connection) =
+                tokio_postgres::connect(SQL_ASCII_DB_URL, tokio_postgres::NoTls)
+                    .await
+                    .unwrap();
             tokio::spawn(connection);
             client
                 .batch_execute("ROLLBACK PREPARED E'e2e-td-ascii-\\xff'")
@@ -731,4 +761,83 @@ psql -qAtXc \"SELECT 'prepared=' || count(*) FROM pg_prepared_xacts \
     assert_eq!(printed(&stdout, "prepared"), "1", "stderr: {stderr}");
     assert_eq!(logins_named(printed(&stdout, "login")), 0);
     assert_eq!(left_prepared, 0);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_down() {
+    create_sql_ascii_database();
+    create_reader_group();
+    sql_ascii_superuser_sql(
+        "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, 'e2e_td_asciiw_') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;",
+    );
+    superuser_sql(
+        "DROP ROLE IF EXISTS e2e_td_asciiw;
+         DROP ROLE IF EXISTS e2e_td_asciiw_group;
+         CREATE ROLE e2e_td_asciiw LOGIN CREATEROLE PASSWORD 'pw-e2e-td-asciiw-admin';
+         GRANT dbvalet_reader TO e2e_td_asciiw WITH ADMIN OPTION;
+         CREATE ROLE e2e_td_asciiw_group NOLOGIN;
+         GRANT e2e_td_asciiw_group TO e2e_td_asciiw WITH ADMIN OPTION;
+         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciiw_group;",
+    );
+    let stored = login(
+        "e2e-td-asciiw",
+        "postgresql://e2e_td_asciiw:pw-e2e-td-asciiw-admin@localhost:5432/e2e_td_ascii_db",
+    );
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-td-asciiw");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        "[databases.e2e-td-asciiw.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
+         writer = { member_of = \"e2e_td_asciiw_group\", read_only = false }\n",
+    )
+    .unwrap();
+
+    // The schema name ends in the byte 0xe9 (LATIN1 é), which isn't UTF-8 on its own. The client
+    // says SQL_ASCII so the server takes the byte as it is.
+    let out = run_as(
+        &dir,
+        "writer",
+        r#"echo login=$PGUSER; printf '%s\n' \
+             "SET client_encoding = 'SQL_ASCII';" \
+             "CREATE SCHEMA \"e2e_td_asciiw_caf$(printf '\351')\";" \
+             "CREATE FUNCTION \"e2e_td_asciiw_caf$(printf '\351')\".f() RETURNS int
+                  LANGUAGE sql AS 'SELECT 1';" \
+             | psql -v ON_ERROR_STOP=1 -qAtX"#,
+    );
+    let schemas_owned_by_group_with_create = sql_ascii_superuser_count(
+        "SELECT count(*) FROM pg_namespace
+         WHERE starts_with(nspname::text, 'e2e_td_asciiw_caf') AND nspacl IS NULL
+           AND nspowner = to_regrole($1) AND has_schema_privilege($1, oid, 'CREATE')",
+        "e2e_td_asciiw_group",
+    );
+    let functions_owned_by_group = sql_ascii_superuser_count(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE starts_with(n.nspname::text, 'e2e_td_asciiw_caf') AND p.proowner = to_regrole($1)",
+        "e2e_td_asciiw_group",
+    );
+    sql_ascii_superuser_sql(
+        "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, 'e2e_td_asciiw_') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;
+         REVOKE CREATE ON DATABASE e2e_td_ascii_db FROM e2e_td_asciiw_group;",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(schemas_owned_by_group_with_create, 1);
+    assert_eq!(functions_owned_by_group, 1);
 }
