@@ -113,9 +113,9 @@ fn create_sql_ascii_database() {
 
 /// Notices are muted: one naming a schema that isn't UTF-8, such as DROP SCHEMA ... CASCADE's
 /// list of what it dropped, can't be sent to this UTF-8 client.
-fn sql_ascii_superuser_sql(sql: &str) {
+fn superuser_sql_in(url: &str, sql: &str) {
     runtime().block_on(async {
-        let (client, connection) = tokio_postgres::connect(SQL_ASCII_DB_URL, tokio_postgres::NoTls)
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
             .await
             .unwrap();
         tokio::spawn(connection);
@@ -127,9 +127,9 @@ fn sql_ascii_superuser_sql(sql: &str) {
     });
 }
 
-fn sql_ascii_superuser_count(sql: &str, name: &str) -> i64 {
+fn superuser_count_in(url: &str, sql: &str, name: &str) -> i64 {
     runtime().block_on(async {
-        let (client, connection) = tokio_postgres::connect(SQL_ASCII_DB_URL, tokio_postgres::NoTls)
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
             .await
             .unwrap();
         tokio::spawn(connection);
@@ -781,7 +781,8 @@ psql -qAtXc \"SELECT 'prepared=' || count(*) FROM pg_prepared_xacts \
 fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_down() {
     create_sql_ascii_database();
     create_reader_group();
-    sql_ascii_superuser_sql(
+    superuser_sql_in(
+        SQL_ASCII_DB_URL,
         "DO $$ DECLARE leftover name; BEGIN
              FOR leftover IN SELECT nspname FROM pg_namespace
                              WHERE starts_with(nspname::text, 'e2e_td_asciiw_') LOOP
@@ -825,18 +826,21 @@ fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_d
                   LANGUAGE sql AS 'SELECT 1';" \
              | psql -v ON_ERROR_STOP=1 -qAtX"#,
     );
-    let schemas_owned_by_group_with_create = sql_ascii_superuser_count(
+    let schemas_owned_by_group_with_create = superuser_count_in(
+        SQL_ASCII_DB_URL,
         "SELECT count(*) FROM pg_namespace
          WHERE starts_with(nspname::text, 'e2e_td_asciiw_caf') AND nspacl IS NULL
            AND nspowner = to_regrole($1) AND has_schema_privilege($1, oid, 'CREATE')",
         "e2e_td_asciiw_group",
     );
-    let functions_owned_by_group = sql_ascii_superuser_count(
+    let functions_owned_by_group = superuser_count_in(
+        SQL_ASCII_DB_URL,
         "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
          WHERE starts_with(n.nspname::text, 'e2e_td_asciiw_caf') AND p.proowner = to_regrole($1)",
         "e2e_td_asciiw_group",
     );
-    sql_ascii_superuser_sql(
+    superuser_sql_in(
+        SQL_ASCII_DB_URL,
         "DO $$ DECLARE leftover name; BEGIN
              FOR leftover IN SELECT nspname FROM pg_namespace
                              WHERE starts_with(nspname::text, 'e2e_td_asciiw_') LOOP
@@ -903,51 +907,54 @@ SQL",
     assert_eq!(functions_owned_by_group, 1);
 }
 
-#[test]
-#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn a_write_run_is_torn_down_where_the_operator_closed_pg_conversion() {
-    if superuser_count(
-        "SELECT count(*) FROM pg_database WHERE datname = $1",
-        "e2e_td_noconv_db",
-    ) == 0
-    {
-        superuser_sql("CREATE DATABASE e2e_td_noconv_db;");
+fn database_url(db: &str) -> String {
+    format!("postgresql://postgres:e2e-throwaway@localhost:5432/{db}")
+}
+
+/// Like [`project_with_writer`], with the CREATEROLE admin `<alias>` (with `-` as `_`) working
+/// in database `db`, created if missing. The group `<admin>_group` owns no schema.
+fn project_with_writer_in(alias: &str, db: &str) -> PathBuf {
+    if superuser_count("SELECT count(*) FROM pg_database WHERE datname = $1", db) == 0 {
+        superuser_sql(&format!("CREATE DATABASE {db};"));
     }
-    let noconv_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_noconv_db";
-    // Catalog grants are per database, so the other tests' databases keep theirs.
-    runtime().block_on(async {
-        let (client, connection) = tokio_postgres::connect(noconv_db_url, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        tokio::spawn(connection);
-        client
-            .batch_execute("REVOKE SELECT ON pg_catalog.pg_conversion FROM PUBLIC;")
-            .await
-            .unwrap();
-    });
     create_reader_group();
-    superuser_sql(
-        "DROP ROLE IF EXISTS e2e_td_noconv;
-         DROP ROLE IF EXISTS e2e_td_noconv_group;
-         CREATE ROLE e2e_td_noconv LOGIN CREATEROLE PASSWORD 'pw-e2e-td-noconv-admin';
-         GRANT dbvalet_reader TO e2e_td_noconv WITH ADMIN OPTION;
-         CREATE ROLE e2e_td_noconv_group NOLOGIN;
-         GRANT e2e_td_noconv_group TO e2e_td_noconv WITH ADMIN OPTION;",
-    );
+    let admin = alias.replace('-', "_");
+    superuser_sql(&format!(
+        "DROP ROLE IF EXISTS {admin};
+         DROP ROLE IF EXISTS {admin}_group;
+         CREATE ROLE {admin} LOGIN CREATEROLE PASSWORD 'pw-{alias}-admin';
+         GRANT dbvalet_reader TO {admin} WITH ADMIN OPTION;
+         CREATE ROLE {admin}_group NOLOGIN;
+         GRANT {admin}_group TO {admin} WITH ADMIN OPTION;"
+    ));
     let stored = login(
-        "e2e-td-noconv",
-        "postgresql://e2e_td_noconv:pw-e2e-td-noconv-admin@localhost:5432/e2e_td_noconv_db",
+        alias,
+        &format!("postgresql://{admin}:pw-{alias}-admin@localhost:5432/{db}"),
     );
     assert!(stored.status.success(), "login: {}", text(&stored.stderr));
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-td-noconv");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(alias);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("dbvalet.toml"),
-        "[databases.e2e-td-noconv.roles]\n\
-         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
-         writer = { member_of = \"e2e_td_noconv_group\", read_only = false }\n",
+        format!(
+            "[databases.{alias}.roles]\n\
+             reader = {{ member_of = \"dbvalet_reader\", read_only = true }}\n\
+             writer = {{ member_of = \"{admin}_group\", read_only = false }}\n"
+        ),
     )
     .unwrap();
+    dir
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_is_torn_down_where_the_operator_closed_pg_conversion() {
+    let dir = project_with_writer_in("e2e-td-noconv", "e2e_td_noconv_db");
+    // Catalog grants are per database, so the other tests' databases keep theirs.
+    superuser_sql_in(
+        &database_url("e2e_td_noconv_db"),
+        "REVOKE SELECT ON pg_catalog.pg_conversion FROM PUBLIC;",
+    );
 
     // The run creates nothing, so its drop needs no schema handover and no catalog read.
     let out = run_as(&dir, "writer", "echo login=$PGUSER");
@@ -964,7 +971,8 @@ fn a_write_run_is_torn_down_where_the_operator_closed_pg_conversion() {
 fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down() {
     create_sql_ascii_database();
     create_reader_group();
-    sql_ascii_superuser_sql(
+    superuser_sql_in(
+        SQL_ASCII_DB_URL,
         "DO $$ DECLARE leftover name; BEGIN
              FOR leftover IN SELECT nspname FROM pg_namespace
                              WHERE starts_with(nspname::text, 'e2e_td_asciig_') LOOP
@@ -981,7 +989,10 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
          GRANT e2e_td_asciig_group TO e2e_td_asciig WITH ADMIN OPTION;
          GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciig_group;",
     );
-    sql_ascii_superuser_sql("CREATE SCHEMA e2e_td_asciig_group AUTHORIZATION e2e_td_asciig_group;");
+    superuser_sql_in(
+        SQL_ASCII_DB_URL,
+        "CREATE SCHEMA e2e_td_asciig_group AUTHORIZATION e2e_td_asciig_group;",
+    );
     let stored = login(
         "e2e-td-asciig",
         "postgresql://e2e_td_asciig:pw-e2e-td-asciig-admin@localhost:5432/e2e_td_ascii_db",
@@ -1011,7 +1022,8 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
                   FROM e2e_td_asciig_group;" \
              | psql -v ON_ERROR_STOP=1 -qAtX"#,
     );
-    let functions_owned_by_group = sql_ascii_superuser_count(
+    let functions_owned_by_group = superuser_count_in(
+        SQL_ASCII_DB_URL,
         "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
          WHERE starts_with(n.nspname::text, 'e2e_td_asciig_caf') AND p.proowner = to_regrole($1)",
         "e2e_td_asciig_group",
@@ -1020,7 +1032,8 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
     let login_name = printed(&stdout, "login").to_owned();
     let left_behind = logins_named(&login_name);
     // Dropping the schema takes the function with it, so a login left behind owns nothing.
-    sql_ascii_superuser_sql(
+    superuser_sql_in(
+        SQL_ASCII_DB_URL,
         "DO $$ DECLARE leftover name; BEGIN
              FOR leftover IN SELECT nspname FROM pg_namespace
                              WHERE starts_with(nspname::text, 'e2e_td_asciig_') LOOP
@@ -1038,4 +1051,152 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
     assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
     assert_eq!(left_behind, 0, "stderr: {stderr}");
     assert_eq!(functions_owned_by_group, 1);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_is_torn_down_where_the_admin_cant_read_pg_prepared_xacts() {
+    let dir = project_with_writer_in("e2e-td-noxacts", "e2e_td_noxacts_db");
+    superuser_sql_in(
+        &database_url("e2e_td_noxacts_db"),
+        "REVOKE SELECT ON pg_catalog.pg_prepared_xacts FROM PUBLIC;",
+    );
+    let can_read = "SELECT count(*) FROM (SELECT) AS one
+                    WHERE has_table_privilege($1, 'pg_catalog.pg_prepared_xacts', 'SELECT')";
+
+    let out = run_as(&dir, "writer", "echo login=$PGUSER");
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    // The view's grant is per database: other databases still let the admin read it.
+    assert_eq!(
+        superuser_count_in(
+            &database_url("e2e_td_noxacts_db"),
+            can_read,
+            "e2e_td_noxacts"
+        ),
+        0
+    );
+    assert_eq!(superuser_count(can_read, "e2e_td_noxacts"), 1);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_whose_admin_exits_on_error_is_torn_down_after_it_revokes_create() {
+    let dir = project_with_writer("e2e-td-exit", "CREATEROLE");
+    superuser_sql("ALTER ROLE e2e_td_exit SET exit_on_error = on;");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c \"CREATE FUNCTION e2e_td_exit_group.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_exit_group FROM e2e_td_exit_group'",
+    );
+    superuser_sql("ALTER ROLE e2e_td_exit RESET exit_on_error;");
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    // Any session may turn it off for itself, which is what teardown does.
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_settings WHERE name = $1 AND context = 'user'",
+            "exit_on_error"
+        ),
+        1
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_gives_its_groups_schema_a_name_with_no_utf8_form_is_torn_down() {
+    let win_db_url = database_url("e2e_td_win_db");
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        "e2e_td_win_db",
+    ) == 0
+    {
+        superuser_sql(
+            "CREATE DATABASE e2e_td_win_db ENCODING 'WIN1252' LC_COLLATE 'C' LC_CTYPE 'C'
+                 TEMPLATE template0;",
+        );
+    }
+    let drop_leftovers = "DO $$ DECLARE leftover name; BEGIN
+             FOR leftover IN SELECT nspname FROM pg_namespace
+                             WHERE starts_with(nspname::text, 'e2e_td_win_') LOOP
+                 EXECUTE format('DROP SCHEMA %I CASCADE', leftover);
+             END LOOP;
+         END $$;";
+    superuser_sql_in(&win_db_url, drop_leftovers);
+    let dir = project_with_writer_in("e2e-td-win", "e2e_td_win_db");
+    superuser_sql("GRANT CREATE ON DATABASE e2e_td_win_db TO e2e_td_win_group;");
+    superuser_sql_in(
+        &win_db_url,
+        "CREATE SCHEMA e2e_td_win_group AUTHORIZATION e2e_td_win_group;",
+    );
+
+    // WIN1252 has no character for the byte 0x81, so PostgreSQL can't convert the plain
+    // REASSIGN OWNED's refusal, which names the schema, for a UTF-8 client.
+    let out = run_as(
+        &dir,
+        "writer",
+        r#"echo login=$PGUSER; printf '%s\n' \
+             "SET client_encoding = 'WIN1252';" \
+             "ALTER SCHEMA e2e_td_win_group RENAME TO \"e2e_td_win_x$(printf '\201')\";" \
+             "CREATE FUNCTION \"e2e_td_win_x$(printf '\201')\".f() RETURNS int
+                  LANGUAGE sql AS 'SELECT 1';" \
+             "REVOKE CREATE ON SCHEMA \"e2e_td_win_x$(printf '\201')\" FROM e2e_td_win_group;" \
+             | psql -v ON_ERROR_STOP=1 -qAtX"#,
+    );
+    let functions_owned_by_group = superuser_count_in(
+        &win_db_url,
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE starts_with(n.nspname::text, 'e2e_td_win_x') AND p.proowner = to_regrole($1)",
+        "e2e_td_win_group",
+    );
+    let stdout = text(&out.stdout);
+    let login_name = printed(&stdout, "login").to_owned();
+    let left_behind = logins_named(&login_name);
+    // Dropping the schema takes the function with it, so a login left behind owns nothing.
+    superuser_sql_in(&win_db_url, drop_leftovers);
+    superuser_sql(&format!(
+        "DROP ROLE IF EXISTS \"{login_name}\";
+         REVOKE CREATE ON DATABASE e2e_td_win_db FROM e2e_td_win_group;"
+    ));
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(left_behind, 0, "stderr: {stderr}");
+    assert_eq!(functions_owned_by_group, 1);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn gc_after_a_killed_write_run_whose_admin_exits_on_error_drops_the_login() {
+    let dir = project_with_writer("e2e-td-exit-gc", "CREATEROLE");
+    superuser_sql("ALTER ROLE e2e_td_exit_gc SET exit_on_error = on;");
+
+    // The child kills dbvalet itself, so the run ends without its teardown.
+    let killed = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c \"CREATE FUNCTION e2e_td_exit_gc_group.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_exit_gc_group FROM e2e_td_exit_gc_group' \
+         && kill -9 $PPID",
+    );
+    let swept = gc_in(&dir);
+    superuser_sql("ALTER ROLE e2e_td_exit_gc RESET exit_on_error;");
+
+    let login_name = printed(&text(&killed.stdout), "login").to_owned();
+    assert_eq!(killed.status.code(), None, "the run wasn't killed");
+    assert!(swept.status.success(), "stderr: {}", text(&swept.stderr));
+    assert_eq!(logins_named(&login_name), 0);
 }

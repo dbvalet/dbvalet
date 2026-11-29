@@ -88,7 +88,7 @@ impl CredentialSource for DirectSource {
         let client = connect(&self.alias, &self.admin)
             .await
             .map_err(connect_failed)?;
-        teardown::pin_search_path(&client)
+        teardown::prepare_session(&client)
             .await
             .map_err(connect_failed)?;
 
@@ -673,7 +673,7 @@ pub(super) async fn drop_login(
         reason,
     };
     let client = connect(alias, admin).await.map_err(drop_failed)?;
-    teardown::pin_search_path(&client)
+    teardown::prepare_session(&client)
         .await
         .map_err(drop_failed)?;
     end_sessions(&client, user, role_oid)
@@ -846,7 +846,9 @@ async fn execute_drop(
         .map_err(|err| describe_sql_error(&err))?
         .get(0);
     if still_exists {
-        let prepared = teardown::prepared_transactions_note(client, user).await?;
+        let prepared = teardown::prepared_transactions_note(client, user)
+            .await
+            .unwrap_or_else(|note| format!(". It couldn't list its prepared transactions: {note}"));
         Err(format!("{reason}{prepared}").into())
     } else {
         Ok(false)

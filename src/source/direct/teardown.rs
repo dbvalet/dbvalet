@@ -27,10 +27,12 @@ impl From<String> for DropFailure {
 
 /// Teardown runs where the run could create functions and operators. With only `pg_catalog`
 /// (and the admin's own temporary schema, last) on the path, none of them can stand in for
-/// the catalog's own in what the admin runs. The connection is closed after teardown.
-pub(super) async fn pin_search_path(client: &Client) -> Result<(), String> {
+/// the catalog's own in what the admin runs. With `exit_on_error` off, a refused statement leaves
+/// the session open, so a write drop can retry with the schema handover. The connection is closed
+/// after teardown.
+pub(super) async fn prepare_session(client: &Client) -> Result<(), String> {
     client
-        .batch_execute("SET search_path = pg_catalog, pg_temp")
+        .batch_execute("SET search_path = pg_catalog, pg_temp; SET exit_on_error = off")
         .await
         .map_err(|err| describe_sql_error(&err))
 }
@@ -44,15 +46,14 @@ const PREPARED_HERE: &str = "
     WHERE owner = $1 AND database = current_database()";
 
 /// Rolls back the login's prepared transactions in this database. Each holds its locks, on the
-/// login's role among them, until it is finished, so `DROP ROLE` would wait on it.
+/// login's role among them, until it is finished, so `DROP ROLE` would wait on it. An admin who
+/// may not read `pg_prepared_xacts` skips this and drops as before; a failed drop then says so.
 pub(super) async fn roll_back_prepared(client: &Client, user: &str) -> Result<(), DropFailure> {
-    let gids: Vec<Vec<u8>> = client
-        .query(PREPARED_HERE, &[&user])
-        .await
-        .map_err(|err| describe_sql_error(&err))?
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
+    let rows = match client.query(PREPARED_HERE, &[&user]).await {
+        Err(err) if err.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => return Ok(()),
+        listed => listed.map_err(|err| describe_sql_error(&err))?,
+    };
+    let gids: Vec<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
     if gids.is_empty() {
         return Ok(());
     }
@@ -149,12 +150,13 @@ pub(super) fn nothing_to_hand_over(err: &tokio_postgres::Error) -> bool {
 
 /// Whether a write drop's plain batch failed where [`schema_handover_sql`] can succeed: the group
 /// lacks CREATE on a schema (42501), or PostgreSQL couldn't send that refusal because the schema's
-/// name isn't UTF-8 (22021). Never on a lost connection.
+/// name isn't UTF-8 (22021) or has no UTF-8 form (22P05). Never on a lost connection.
 pub(super) fn handover_may_help(client: &Client, err: &tokio_postgres::Error) -> bool {
     err.code().is_some_and(|code| {
         [
             SqlState::INSUFFICIENT_PRIVILEGE,
             SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+            SqlState::UNTRANSLATABLE_CHARACTER,
         ]
         .contains(code)
     }) && !connection_lost(client, err)
