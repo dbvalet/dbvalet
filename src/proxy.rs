@@ -60,6 +60,9 @@ const DESCRIPTORS_EXHAUSTED_PAUSE: Duration = Duration::from_millis(100);
 /// An aborted idle handshake is dropped on the runtime's next turn, so needing more yields
 /// than this means it's busy, and the accept loop pauses instead of waiting on it.
 const MAX_EVICTION_YIELDS: usize = 8;
+/// A flood that reconnects as soon as it's closed would otherwise churn the accept loop on a
+/// whole core, and turn the pending handshakes over faster than a real client logs in.
+const EVICTION_PACE: Duration = Duration::from_millis(1);
 /// Any other accept error belongs to one connection, so the next accept likely succeeds.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(10);
 /// Long enough for the accept loop to close an idle handshake, and the handshake deadline
@@ -209,17 +212,7 @@ async fn accept(
                     if out_of_descriptors(&err)
                         && let Some(evicted) = evict_oldest(&mut pending)
                     {
-                        // An aborted task frees its descriptor only once the runtime drops
-                        // it, so the next accept waits for that: one shortage, one eviction.
-                        for _ in 0..MAX_EVICTION_YIELDS {
-                            if evicted.is_finished() {
-                                break;
-                            }
-                            tokio::task::yield_now().await;
-                        }
-                        if !evicted.is_finished() {
-                            tokio::time::sleep(DESCRIPTORS_EXHAUSTED_PAUSE).await;
-                        }
+                        wait_for_eviction(&evicted).await;
                     } else {
                         tokio::time::sleep(accept_error_pause(&err)).await;
                     }
@@ -241,6 +234,23 @@ fn evict_oldest(pending: &mut VecDeque<(AbortHandle, Weak<()>)>) -> Option<Abort
     let (oldest, _) = pending.pop_front()?;
     oldest.abort();
     Some(oldest)
+}
+
+/// An aborted task frees its descriptor only once the runtime drops it, so the next accept
+/// waits for that, one shortage to one eviction, and then for [`EVICTION_PACE`].
+async fn wait_for_eviction(evicted: &AbortHandle) {
+    for _ in 0..MAX_EVICTION_YIELDS {
+        if evicted.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let pause = if evicted.is_finished() {
+        EVICTION_PACE
+    } else {
+        DESCRIPTORS_EXHAUSTED_PAUSE
+    };
+    tokio::time::sleep(pause).await;
 }
 
 fn out_of_descriptors(err: &io::Error) -> bool {
@@ -792,6 +802,38 @@ mod tests {
 
             assert_eq!(received, b"");
             assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn each_eviction_for_a_descriptor_waits_out_the_pace_before_the_next_accept() {
+        bounded(async {
+            let mut pending = VecDeque::new();
+            for _ in 0..2 {
+                let unauthenticated = Arc::new(());
+                let marker = Arc::downgrade(&unauthenticated);
+                let task = tokio::spawn(async move {
+                    let _unauthenticated = unauthenticated;
+                    std::future::pending::<()>().await;
+                });
+                pending.push_back((task.abort_handle(), marker));
+            }
+
+            let started = Instant::now();
+            let mut freed = Vec::new();
+            for _ in 0..2 {
+                let evicted = evict_oldest(&mut pending).unwrap();
+                wait_for_eviction(&evicted).await;
+                freed.push(evicted.is_finished());
+            }
+
+            assert_eq!(freed, [true, true]);
+            assert!(
+                started.elapsed() >= 2 * EVICTION_PACE,
+                "{:?}",
+                started.elapsed()
+            );
         })
         .await;
     }
