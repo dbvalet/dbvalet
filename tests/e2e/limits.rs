@@ -1,5 +1,5 @@
 //! The proxy under idle connections, exhausted file descriptors and its handshake deadline.
-//! These read the run's CPU time and descriptors from `/proc`, so they run on Linux only.
+//! These read the run's CPU time from `/proc`, so they run on Linux only.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -41,6 +41,8 @@ const HELD_SESSIONS: usize = 20;
 /// a run has been seen to keep.
 const HELD_AT_THE_TOKEN: usize = 5;
 const RECONNECTING_FLOOD_THREADS: usize = 60;
+/// A fill takes about a second even on a loaded runner.
+const FILL_WITHIN: Duration = Duration::from_secs(30);
 /// Well before the 30 s the cancelled query would sleep.
 const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 /// How long the run's CPU time is sampled while the proxy has nothing to do.
@@ -134,12 +136,6 @@ impl LimitedRun {
         fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
     }
 
-    fn open_descriptors(&self) -> usize {
-        std::fs::read_dir(format!("{}/fd", self.proc_dir()))
-            .unwrap()
-            .count()
-    }
-
     /// Lets the child exit and waits for the run's teardown.
     fn finish(mut self) -> Output {
         self.child.stdin.take().unwrap().write_all(b"\n").unwrap();
@@ -188,7 +184,7 @@ fn select_42_through(run: &LimitedRun) -> Result<String, String> {
             Ok(answer) => answer.map_err(|err| match err.as_db_error() {
                 Some(refusal) => format!(
                     "db error {}{}",
-                    refusal.code().code(),
+                    sqlstate(refusal.code().code()),
                     descriptor_label(refusal.message())
                 ),
                 None => err.to_string(),
@@ -219,7 +215,12 @@ fn at_the_token_prompt(run: &LimitedRun) -> TcpStream {
     )
     .unwrap();
     socket.write_all(&startup).unwrap();
-    assert_eq!(read_frame(&mut socket), (b'R', b"\0\0\0\x03".to_vec()));
+    // Fixed text: an unexpected frame could hold a cancel key.
+    let (tag, body) = read_frame(&mut socket);
+    assert!(
+        tag == b'R' && body == b"\0\0\0\x03",
+        "the proxy didn't ask for the token"
+    );
     socket
 }
 
@@ -248,7 +249,20 @@ fn refusal_label(fields: &[u8]) -> String {
             .map(|value| String::from_utf8_lossy(value).into_owned())
             .unwrap_or_default()
     };
-    format!("{}{}", field(b'C'), descriptor_label(&field(b'M')))
+    format!(
+        "{}{}",
+        sqlstate(&field(b'C')),
+        descriptor_label(&field(b'M'))
+    )
+}
+
+/// A SQLSTATE is five ASCII letters or digits; anything else may be arbitrary text.
+fn sqlstate(code: &str) -> &str {
+    if code.len() == 5 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        code
+    } else {
+        "an invalid SQLSTATE"
+    }
 }
 
 /// Names the one failure these tests look for, without echoing the message.
@@ -284,23 +298,18 @@ fn hold_sessions(
     })
 }
 
-/// Opens idle connections one at a time until the proxy has to close one to accept the
-/// next, which shows its descriptor table is full. It's done before the first socket could
-/// reach its handshake deadline, so that close is an eviction.
+/// Opens idle connections one at a time, each waiting at the token prompt, until the proxy
+/// has to close one to accept the next, which shows its descriptor table is full. A refusal
+/// at the handshake deadline isn't silent, so that close is an eviction however long the
+/// fill takes.
 fn fill_descriptors(run: &LimitedRun) -> Vec<TcpStream> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let deadline = Instant::now() + FILL_WITHIN;
     let mut idle = Vec::new();
+    // The prompt shows each was accepted: the run's descriptor count can't, since another of
+    // its descriptors may close at the same moment.
     while closed_count(&idle) == 0 {
-        let before = run.open_descriptors();
-        idle.push(TcpStream::connect(("127.0.0.1", run.port)).unwrap());
-        while run.open_descriptors() == before && closed_count(&idle) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "the proxy neither accepted nor evicted"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(Instant::now() < deadline, "the fill outlived the deadline");
+        assert!(Instant::now() < deadline, "the fill outlived its deadline");
+        idle.push(at_the_token_prompt(run));
     }
     idle
 }
@@ -392,13 +401,18 @@ fn reconnecting_flood(port: u16, flood: Arc<Flood>) -> thread::JoinHandle<()> {
                 .set_read_timeout(Some(Duration::from_millis(500)))
                 .unwrap();
             let mut reader = &socket;
+            // A refusal at the handshake deadline comes before its EOF; only a silent close
+            // is an eviction.
+            let mut refused = false;
             while flood.going(started) {
                 match reader.read(&mut [0; 256]) {
                     Ok(0) => {
-                        flood.evicted.fetch_add(1, Ordering::Relaxed);
+                        if !refused {
+                            flood.evicted.fetch_add(1, Ordering::Relaxed);
+                        }
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(_) => refused = true,
                     Err(err)
                         if matches!(
                             err.kind(),
