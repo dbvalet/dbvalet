@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use tokio_postgres::error::SqlState;
 
 use crate::support::{
@@ -83,15 +83,16 @@ impl LimitedRun {
             token: SecretString::from(""),
             _watchdog: watchdog,
         };
-        // Holds the token, so it's never printed.
-        let mut seen = String::new();
-        while !seen.ends_with("READY\n") {
-            let read = run.stdout.read_line(&mut seen).unwrap();
+        // Holds the token, so it's secret too.
+        let mut seen = SecretBox::new(Box::<String>::default());
+        while !seen.expose_secret().ends_with("READY\n") {
+            let read = run.stdout.read_line(seen.expose_secret_mut()).unwrap();
             assert_ne!(read, 0, "the child exited before it was ready");
         }
-        run.port = printed(&seen, "port").parse().unwrap();
-        run.login = printed(&seen, "login").to_owned();
-        run.token = SecretString::from(printed(&seen, "token"));
+        let seen = seen.expose_secret();
+        run.port = printed(seen, "port").parse().unwrap();
+        run.login = printed(seen, "login").to_owned();
+        run.token = SecretString::from(printed(seen, "token"));
         run
     }
 

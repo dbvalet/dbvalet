@@ -91,6 +91,11 @@ struct Access {
 }
 
 /// Listens on a random port of 127.0.0.1 until [`Proxy::stop`].
+///
+/// # Panics
+///
+/// On a multi-threaded runtime: closing the oldest pending handshake relies on a
+/// current-thread one.
 pub async fn start(
     endpoint: Endpoint,
     login: UpstreamLogin,
