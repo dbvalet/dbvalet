@@ -25,6 +25,7 @@ mod connect;
 mod doctor;
 mod group_role;
 mod init;
+mod teardown;
 use connect::{connect, connect_with_cancel_tls};
 pub use doctor::{Check, doctor};
 use group_role::{AdminGrants, GroupRoleStatus, inspect_group_role, read_admin_grants};
@@ -79,13 +80,16 @@ impl CredentialSource for DirectSource {
                 return Ok(report);
             }
         };
-        let client =
-            connect(&self.alias, &self.admin)
-                .await
-                .map_err(|reason| SourceError::Connect {
-                    alias: self.alias.clone(),
-                    reason,
-                })?;
+        let connect_failed = |reason| SourceError::Connect {
+            alias: self.alias.clone(),
+            reason,
+        };
+        let client = connect(&self.alias, &self.admin)
+            .await
+            .map_err(connect_failed)?;
+        teardown::pin_search_path(&client)
+            .await
+            .map_err(connect_failed)?;
 
         // Pass (b) leaves every login with an entry alone. This alias's entries are pass (a)'s.
         // Another alias's are that alias's sweep's, which connects to the database holding the
@@ -640,6 +644,9 @@ pub(super) async fn drop_login(
         reason,
     };
     let client = connect(alias, admin).await.map_err(drop_failed)?;
+    teardown::pin_search_path(&client)
+        .await
+        .map_err(drop_failed)?;
     end_sessions(&client, user, role_oid)
         .await
         .map_err(drop_failed)?;
@@ -757,15 +764,20 @@ async fn owns_objects_here(client: &Client, role_oid: u32) -> Result<bool, Strin
         .map_err(|err| describe_sql_error(&err))
 }
 
-/// Runs [`drop_login_sql`]. Returns false when the login was already gone, as when a sweep
-/// elsewhere dropped it first.
+/// Runs [`drop_login_sql`], once the login's sessions have ended and nothing it left can block
+/// it. Returns false when the login was already gone, as when a sweep elsewhere dropped it first.
 async fn execute_drop(
     client: &Client,
     user: &str,
     reassign_to: Option<&str>,
 ) -> Result<bool, String> {
+    teardown::roll_back_prepared(client, user).await?;
+    let open_schemas = match reassign_to {
+        Some(group) => teardown::schemas_to_open(client, user, group).await?,
+        None => Vec::new(),
+    };
     let Err(err) = client
-        .batch_execute(&drop_login_sql(user, reassign_to))
+        .batch_execute(&drop_login_sql(user, reassign_to, &open_schemas))
         .await
     else {
         return Ok(true);
@@ -779,7 +791,8 @@ async fn execute_drop(
         .map_err(|err| describe_sql_error(&err))?
         .get(0);
     if still_exists {
-        Err(describe_sql_error(&err))
+        let prepared = teardown::prepared_transactions_note(client, user).await?;
+        Err(format!("{}{prepared}", describe_sql_error(&err)))
     } else {
         Ok(false)
     }
@@ -821,19 +834,32 @@ async fn end_sessions(client: &Client, user: &str, role_oid: Option<u32>) -> Res
 /// Without a group to reassign to, as for a read-only login, everything the login owns is
 /// dropped, including anything created despite read-only defaults (such as large objects
 /// before PostgreSQL 16).
-fn drop_login_sql(user: &str, reassign_to: Option<&str>) -> String {
+///
+/// With a group, the group holds CREATE on `open_schemas` only while `REASSIGN OWNED` runs. One
+/// simple query is one transaction, so a failure anywhere leaves every grant as it was.
+fn drop_login_sql(user: &str, reassign_to: Option<&str>, open_schemas: &[String]) -> String {
     let login = quote_ident(user);
     match reassign_to {
         None => format!(
             "DROP OWNED BY {login};
              DROP ROLE {login};"
         ),
-        Some(group) => format!(
-            "REASSIGN OWNED BY {login} TO {group};
-             DROP OWNED BY {login};
-             DROP ROLE {login};",
-            group = quote_ident(group)
-        ),
+        Some(group) => {
+            let group = quote_ident(group);
+            let schemas = open_schemas.iter().map(|schema| quote_ident(schema));
+            let grants: String = schemas
+                .clone()
+                .map(|schema| format!("GRANT CREATE ON SCHEMA {schema} TO {group};\n"))
+                .collect();
+            let revokes: String = schemas
+                .map(|schema| format!("REVOKE CREATE ON SCHEMA {schema} FROM {group};\n"))
+                .collect();
+            format!(
+                "{grants}REASSIGN OWNED BY {login} TO {group};
+                 {revokes}DROP OWNED BY {login};
+                 DROP ROLE {login};"
+            )
+        }
     }
 }
 
@@ -925,7 +951,7 @@ mod tests {
 
     #[test]
     fn dropping_a_read_only_login_skips_reassign_owned() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None);
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, &[]);
         assert!(!sql.contains("REASSIGN OWNED"), "{sql}");
         assert!(
             sql.contains("DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";"),
@@ -939,7 +965,7 @@ mod tests {
 
     #[test]
     fn dropping_a_writable_login_reassigns_owned_objects_to_its_group() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"));
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), &[]);
         assert!(
             sql.contains("REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\";"),
             "{sql}"
@@ -951,6 +977,30 @@ mod tests {
         assert!(
             sql.contains("DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\";"),
             "{sql}"
+        );
+        assert!(!sql.contains("GRANT"), "{sql}");
+    }
+
+    #[test]
+    fn a_writable_login_gets_create_for_its_group_only_around_reassign_owned() {
+        let sql = drop_login_sql(
+            "dbvalet_aaaaaaaaaaaaaaaa",
+            Some("dbvalet_writer"),
+            &["app".to_owned(), "odd\"name".to_owned()],
+        );
+        let statements: Vec<&str> = sql.split(';').map(str::trim).collect();
+        assert_eq!(
+            statements,
+            [
+                "GRANT CREATE ON SCHEMA \"app\" TO \"dbvalet_writer\"",
+                "GRANT CREATE ON SCHEMA \"odd\"\"name\" TO \"dbvalet_writer\"",
+                "REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\"",
+                "REVOKE CREATE ON SCHEMA \"app\" FROM \"dbvalet_writer\"",
+                "REVOKE CREATE ON SCHEMA \"odd\"\"name\" FROM \"dbvalet_writer\"",
+                "DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\"",
+                "DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\"",
+                "",
+            ]
         );
     }
 }

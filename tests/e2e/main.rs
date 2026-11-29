@@ -15,4 +15,5 @@ mod run_proxy;
 mod signals;
 mod support;
 mod sweep_gc;
+mod teardown_hostile;
 mod write_runs;

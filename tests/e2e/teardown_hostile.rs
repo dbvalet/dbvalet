@@ -1,0 +1,594 @@
+//! Teardown and `dbvalet gc` after a run's command left something behind that blocks
+//! `REASSIGN OWNED` or `DROP ROLE`: a schema whose CREATE it revoked, or a prepared transaction.
+//! The prepared-transaction tests need a server started with `max_prepared_transactions > 0`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use crate::support::{
+    DBVALET, SUPERUSER_URL, gc_command, output_within, printed, project_with_reader_and_admin,
+    runtime, superuser_count, superuser_sql, sweeping, text,
+};
+
+/// Long enough for a run's mint and teardown, including one 10 s lock timeout, on a loaded
+/// CI runner.
+const RUN_LIMIT: Duration = Duration::from_secs(60);
+
+/// An admin `<alias>` (with `-` as `_`) that has `admin_attributes` and ADMIN on the writer
+/// group `<admin>_group`, which owns a schema of its own name. `dbvalet.toml` lists a read-only
+/// `reader` and a writable `writer` role.
+fn project_with_writer(alias: &str, admin_attributes: &str) -> PathBuf {
+    let dir = project_with_reader_and_admin(alias, admin_attributes);
+    let admin = alias.replace('-', "_");
+    superuser_sql(&format!(
+        "DROP SCHEMA IF EXISTS {admin}_group CASCADE;
+         DROP ROLE IF EXISTS {admin}_group;
+         CREATE ROLE {admin}_group NOLOGIN;
+         CREATE SCHEMA {admin}_group AUTHORIZATION {admin}_group;
+         GRANT {admin}_group TO {admin} WITH ADMIN OPTION;"
+    ));
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        format!(
+            "[databases.{alias}.roles]\n\
+             reader = {{ member_of = \"dbvalet_reader\", read_only = true }}\n\
+             writer = {{ member_of = \"{admin}_group\", read_only = false }}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn run_as(dir: &Path, role: &str, script: &str) -> Output {
+    let _sweeping = sweeping();
+    let mut run = Command::new(DBVALET);
+    run.current_dir(dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["run", "--role", role, "--allow-plaintext", "--", "sh", "-c"])
+        .arg(script);
+    output_within(run, RUN_LIMIT)
+}
+
+fn gc_in(dir: &Path) -> Output {
+    let _sweeping = sweeping();
+    output_within(gc_command(dir), RUN_LIMIT)
+}
+
+fn logins_named(login: &str) -> i64 {
+    superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login)
+}
+
+/// The schema's ACL as PostgreSQL prints it, so a stray grant or grantor shows up.
+fn schema_acl(schema: &str) -> String {
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(SUPERUSER_URL, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .query_one(
+                "SELECT nspacl::text FROM pg_namespace WHERE nspname = $1",
+                &[&schema],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    })
+}
+
+/// How many CREATE grants on the schema, from any grantor, name its own-name group as grantee.
+fn create_grants_to_group(schema_and_group: &str) -> i64 {
+    superuser_count(
+        "SELECT count(*)
+         FROM pg_namespace n, aclexplode(n.nspacl) a
+         WHERE n.nspname = $1 AND a.grantee = to_regrole($1) AND a.privilege_type = 'CREATE'",
+        schema_and_group,
+    )
+}
+
+fn assert_prepared_transactions_enabled() {
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_settings WHERE name = $1 AND setting::int > 0",
+            "max_prepared_transactions"
+        ),
+        1,
+        "start PostgreSQL with -c max_prepared_transactions=64 for this test"
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_revokes_its_groups_create_is_torn_down_and_the_acl_stays_revoked() {
+    let dir = project_with_writer("e2e-td-revoke", "CREATEROLE");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c \"CREATE FUNCTION e2e_td_revoke_group.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_revoke_group FROM e2e_td_revoke_group' \
+         -c \"SELECT 'acl=' || nspacl::text FROM pg_namespace \
+              WHERE nspname = 'e2e_td_revoke_group'\"",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_proc
+             WHERE proname = 'f' AND pronamespace = to_regnamespace($1) AND proowner = to_regrole($1)",
+            "e2e_td_revoke_group"
+        ),
+        1
+    );
+    assert_eq!(
+        printed(&stdout, "acl"),
+        "{e2e_td_revoke_group=U/e2e_td_revoke_group}"
+    );
+    assert_eq!(
+        schema_acl("e2e_td_revoke_group"),
+        "{e2e_td_revoke_group=U/e2e_td_revoke_group}"
+    );
+    assert_eq!(create_grants_to_group("e2e_td_revoke_group"), 0);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_revokes_create_on_its_own_schema_is_torn_down_and_the_group_lacks_it() {
+    let dir = project_with_writer("e2e-td-own", "CREATEROLE");
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_own_scratch CASCADE;
+         GRANT CREATE ON DATABASE postgres TO e2e_td_own_group;",
+    );
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c 'CREATE SCHEMA e2e_td_own_scratch' \
+         -c \"CREATE FUNCTION e2e_td_own_scratch.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_own_scratch FROM CURRENT_USER' \
+         -c \"SELECT 'acl=' || nspacl::text FROM pg_namespace \
+              WHERE nspname = 'e2e_td_own_scratch'\"",
+    );
+    let acl_after = schema_acl("e2e_td_own_scratch");
+    let function_owner_is_group = superuser_count(
+        "SELECT count(*) FROM pg_proc
+         WHERE proname = 'f' AND pronamespace = 'e2e_td_own_scratch'::regnamespace
+           AND proowner = to_regrole($1)",
+        "e2e_td_own_group",
+    );
+    let schema_owner_is_group = superuser_count(
+        "SELECT count(*) FROM pg_namespace
+         WHERE nspname = 'e2e_td_own_scratch' AND nspowner = to_regrole($1)",
+        "e2e_td_own_group",
+    );
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_own_scratch CASCADE;
+         REVOKE CREATE ON DATABASE postgres FROM e2e_td_own_group;",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    let login_name = printed(&stdout, "login");
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(login_name), 0);
+    assert_eq!(function_owner_is_group, 1);
+    assert_eq!(schema_owner_is_group, 1);
+    assert_eq!(
+        printed(&stdout, "acl"),
+        format!("{{{login_name}=U/{login_name}}}")
+    );
+    assert_eq!(acl_after, "{e2e_td_own_group=U/e2e_td_own_group}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn gc_after_a_killed_write_run_that_revoked_its_groups_create_drops_the_login() {
+    let dir = project_with_writer("e2e-td-revoke-gc", "CREATEROLE");
+
+    // The child kills dbvalet itself, so the run ends without its teardown.
+    let killed = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c \"CREATE FUNCTION e2e_td_revoke_gc_group.f() RETURNS int LANGUAGE sql \
+              AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_revoke_gc_group FROM e2e_td_revoke_gc_group' \
+         && kill -9 $PPID",
+    );
+    let swept = gc_in(&dir);
+
+    let killed_stdout = text(&killed.stdout);
+    let login_name = printed(&killed_stdout, "login");
+    assert_eq!(killed.status.code(), None, "the run wasn't killed");
+    assert!(swept.status.success(), "stderr: {}", text(&swept.stderr));
+    assert!(
+        text(&swept.stdout).contains(&format!(
+            "`e2e-td-revoke-gc`: dropped the leftover login `{login_name}`\n"
+        )),
+        "stdout: {}",
+        text(&swept.stdout)
+    );
+    assert_eq!(logins_named(login_name), 0);
+    assert_eq!(
+        schema_acl("e2e_td_revoke_gc_group"),
+        "{e2e_td_revoke_gc_group=U/e2e_td_revoke_gc_group}"
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_names_the_schema_and_fix() {
+    let dir = project_with_writer("e2e-td-third", "CREATEROLE");
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_third_schema CASCADE;
+         DROP ROLE IF EXISTS e2e_td_third_owner;
+         CREATE ROLE e2e_td_third_owner NOLOGIN;
+         CREATE SCHEMA e2e_td_third_schema AUTHORIZATION e2e_td_third_owner;
+         GRANT USAGE, CREATE ON SCHEMA e2e_td_third_schema TO e2e_td_third_group;",
+    );
+
+    // The schema's owner, not the run, takes the group's CREATE away after the function exists.
+    let out = run_as(
+        &dir,
+        "writer",
+        &format!(
+            "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+             -c \"CREATE FUNCTION e2e_td_third_schema.f() RETURNS int LANGUAGE sql \
+                  AS 'SELECT 1'\" \
+             && psql '{SUPERUSER_URL}' -v ON_ERROR_STOP=1 -qAtX \
+             -c 'REVOKE CREATE ON SCHEMA e2e_td_third_schema FROM e2e_td_third_group'"
+        ),
+    );
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    let login_name = printed(&stdout, "login");
+    let left_behind = logins_named(login_name);
+    superuser_sql(&format!(
+        "REASSIGN OWNED BY \"{login_name}\" TO \"e2e_td_third_group\"; \
+         DROP OWNED BY \"{login_name}\"; DROP ROLE \"{login_name}\";"
+    ));
+    let dropped_by_the_suggested_sql = logins_named(login_name);
+    superuser_sql("DROP SCHEMA IF EXISTS e2e_td_third_schema CASCADE;");
+
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(left_behind, 1);
+    assert!(stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("\"e2e_td_third_schema\""),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "REASSIGN OWNED BY \"{login_name}\" TO \"e2e_td_third_group\"; \
+             DROP OWNED BY \"{login_name}\"; DROP ROLE \"{login_name}\";"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("pw-e2e-td-third-admin"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(dropped_by_the_suggested_sql, 0);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_shadows_a_catalog_function_in_the_admins_search_path_is_torn_down() {
+    let dir = project_with_writer("e2e-td-shadow", "CREATEROLE");
+    superuser_sql(
+        "DROP FUNCTION IF EXISTS public.has_schema_privilege(oid, oid, text);
+         GRANT CREATE ON SCHEMA public TO e2e_td_shadow_group;
+         ALTER ROLE e2e_td_shadow SET search_path = public, pg_catalog;",
+    );
+
+    // Ahead of pg_catalog for the admin, the run's copy would say the group still has CREATE.
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+         -c \"CREATE FUNCTION e2e_td_shadow_group.f() RETURNS int LANGUAGE sql AS 'SELECT 1'\" \
+         -c 'REVOKE CREATE ON SCHEMA e2e_td_shadow_group FROM e2e_td_shadow_group' \
+         -c \"CREATE FUNCTION public.has_schema_privilege(oid, oid, text) RETURNS boolean \
+              LANGUAGE sql AS 'SELECT true'\"",
+    );
+    superuser_sql(
+        "DROP FUNCTION IF EXISTS public.has_schema_privilege(oid, oid, text);
+         REVOKE CREATE ON SCHEMA public FROM e2e_td_shadow_group;",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        schema_acl("e2e_td_shadow_group"),
+        "{e2e_td_shadow_group=U/e2e_td_shadow_group}"
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_write_run_that_leaves_a_prepared_transaction_is_torn_down_and_it_is_rolled_back() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-prepared", "CREATEROLE");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
+BEGIN;
+CREATE TABLE e2e_td_prepared_group.t (id int);
+PREPARE TRANSACTION 'e2e-td-prepared';
+SQL",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE gid = $1",
+            "e2e-td-prepared"
+        ),
+        0
+    );
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = $1",
+            "e2e_td_prepared_group"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn gc_after_a_killed_write_run_that_left_a_prepared_transaction_drops_the_login() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-prepared-gc", "CREATEROLE");
+
+    // The child kills dbvalet itself, so the run ends without its teardown.
+    let killed = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL' && kill -9 $PPID
+BEGIN;
+CREATE TABLE e2e_td_prepared_gc_group.t (id int);
+PREPARE TRANSACTION 'e2e-td-prepared-gc';
+SQL",
+    );
+    let swept = gc_in(&dir);
+
+    let killed_stdout = text(&killed.stdout);
+    let login_name = printed(&killed_stdout, "login");
+    assert_eq!(killed.status.code(), None, "the run wasn't killed");
+    assert!(swept.status.success(), "stderr: {}", text(&swept.stderr));
+    assert!(
+        text(&swept.stdout).contains(&format!(
+            "`e2e-td-prepared-gc`: dropped the leftover login `{login_name}`\n"
+        )),
+        "stdout: {}",
+        text(&swept.stdout)
+    );
+    assert_eq!(logins_named(login_name), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE gid = $1",
+            "e2e-td-prepared-gc"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_read_only_run_that_leaves_a_prepared_transaction_has_it_rolled_back() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-prepared-reader", "CREATEROLE");
+
+    let out = run_as(
+        &dir,
+        "reader",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
+BEGIN;
+SELECT 1;
+PREPARE TRANSACTION 'e2e-td-prepared-reader';
+SQL",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE gid = $1",
+            "e2e-td-prepared-reader"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_superuser_admin_rolls_back_a_write_runs_prepared_transaction_and_drops_the_login() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-prepared-super", "SUPERUSER");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
+BEGIN;
+CREATE TABLE e2e_td_prepared_super_group.t (id int);
+PREPARE TRANSACTION 'e2e-td-prepared-super';
+SQL",
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE gid = $1",
+            "e2e-td-prepared-super"
+        ),
+        0
+    );
+}
+
+/// Prepares one transaction per awkward gid, each containing `tag`. Two hold a table lock, so
+/// teardown can't drop the login without rolling them back. The rest would run
+/// `CREATE TABLE <group>.injected` if a gid were spliced into SQL unquoted.
+fn hostile_gids_script(group: &str, tag: &str) -> String {
+    format!(
+        r#"echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX <<'SQL'
+BEGIN; CREATE TABLE {group}.a (); PREPARE TRANSACTION '{tag} it''s';
+BEGIN; CREATE TABLE {group}.b (); PREPARE TRANSACTION '{tag} back\slash';
+BEGIN; PREPARE TRANSACTION '{tag} esc\''; CREATE TABLE {group}.injected (); --';
+BEGIN; PREPARE TRANSACTION '{tag} semi; CREATE TABLE {group}.injected (); --';
+BEGIN; PREPARE TRANSACTION '{tag} $$; CREATE TABLE {group}.injected (); $$';
+BEGIN; PREPARE TRANSACTION '{tag} new
+line; CREATE TABLE {group}.injected ();';
+SQL
+psql -qAtXc "SELECT 'prepared=' || count(*) FROM pg_prepared_xacts WHERE strpos(gid, '{tag}') > 0""#
+    )
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn prepared_transactions_with_hostile_gids_are_rolled_back_and_nothing_else_runs() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-gids", "CREATEROLE");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        &hostile_gids_script("e2e_td_gids_group", "e2e-td-gids-std"),
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(printed(&stdout, "prepared"), "6", "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE strpos(gid, $1) > 0",
+            "e2e-td-gids-std"
+        ),
+        0
+    );
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = $1",
+            "e2e_td_gids_group"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn hostile_gids_are_rolled_back_for_an_admin_without_standard_conforming_strings() {
+    assert_prepared_transactions_enabled();
+    let dir = project_with_writer("e2e-td-gids-nonstd", "CREATEROLE");
+    superuser_sql("ALTER ROLE e2e_td_gids_nonstd SET standard_conforming_strings = off;");
+
+    let out = run_as(
+        &dir,
+        "writer",
+        &hostile_gids_script("e2e_td_gids_nonstd_group", "e2e-td-gids-nonstd"),
+    );
+
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(printed(&stdout, "prepared"), "6", "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&stdout, "login")), 0);
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_prepared_xacts WHERE strpos(gid, $1) > 0",
+            "e2e-td-gids-nonstd"
+        ),
+        0
+    );
+    assert_eq!(
+        superuser_count(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = $1",
+            "e2e_td_gids_nonstd_group"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_prepared_transaction_in_another_database_is_named_in_the_teardown_error() {
+    assert_prepared_transactions_enabled();
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        "e2e_td_other_db",
+    ) == 0
+    {
+        superuser_sql("CREATE DATABASE e2e_td_other_db;");
+    }
+    let other_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_other_db";
+    let dir = project_with_writer("e2e-td-other-db", "CREATEROLE");
+
+    // An operator's session in the other database leaves a transaction prepared as the login
+    // that holds a lock on its role, which the run's own database can't release.
+    let out = run_as(
+        &dir,
+        "reader",
+        &format!(
+            "echo login=$PGUSER; psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
+BEGIN;
+CREATE TABLE e2e_td_other_t ();
+ALTER TABLE e2e_td_other_t OWNER TO \"$PGUSER\";
+SET LOCAL ROLE \"$PGUSER\";
+PREPARE TRANSACTION 'e2e-td-other-gid';
+SQL"
+        ),
+    );
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    let login_name = printed(&stdout, "login");
+    let left_behind = logins_named(login_name);
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(other_db_url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("ROLLBACK PREPARED 'e2e-td-other-gid'")
+            .await
+            .unwrap();
+    });
+    superuser_sql(&format!("DROP ROLE IF EXISTS \"{login_name}\";"));
+
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(left_behind, 1);
+    assert!(stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("ROLLBACK PREPARED 'e2e-td-other-gid'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("\"e2e_td_other_db\""), "stderr: {stderr}");
+}
