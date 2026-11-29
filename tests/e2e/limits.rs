@@ -311,6 +311,7 @@ fn fill_descriptors(run: &LimitedRun) -> Vec<TcpStream> {
         assert!(Instant::now() < deadline, "the fill outlived its deadline");
         idle.push(at_the_token_prompt(run));
     }
+    assert!(Instant::now() < deadline, "the fill outlived its deadline");
     idle
 }
 
