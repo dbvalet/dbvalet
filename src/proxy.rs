@@ -20,7 +20,7 @@ use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -62,6 +62,9 @@ const DESCRIPTORS_EXHAUSTED_PAUSE: Duration = Duration::from_millis(100);
 const MAX_EVICTION_YIELDS: usize = 8;
 /// Any other accept error belongs to one connection, so the next accept likely succeeds.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(10);
+/// Long enough for the accept loop to close an idle handshake, and the handshake deadline
+/// bounds the retries.
+const DIAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub struct Proxy {
@@ -92,6 +95,8 @@ struct Access {
     sql_log: Option<RunLog>,
     deadline: AccessDeadline,
     cancel_targets: CancelTargets,
+    /// A login or cancel has a dial to make and the proxy is out of descriptors.
+    descriptor_wanted: Notify,
 }
 
 /// Listens on a random port of 127.0.0.1 until [`Proxy::stop`].
@@ -130,6 +135,7 @@ pub async fn start(
         sql_log,
         deadline,
         cancel_targets: Mutex::default(),
+        descriptor_wanted: Notify::new(),
     });
     // The accept loop's eviction relies on no task running between its check and its abort.
     assert_eq!(
@@ -219,6 +225,10 @@ async fn accept(
                     }
                 }
             },
+            () = access.descriptor_wanted.notified() => {
+                // The dial retries shortly, so it gets the descriptor this frees.
+                evict_oldest(&mut pending);
+            }
             Some(_) = connections.join_next() => {}
         }
     }
@@ -273,6 +283,8 @@ async fn relay(
     let parameters = match startup? {
         Startup::Session(parameters) => parameters,
         Startup::Cancel(key) => {
+            // Its dial may ask for an idle handshake to be closed, and that mustn't be itself.
+            drop(unauthenticated);
             // PostgreSQL never answers a cancel request either, so a failed or late one ends
             // quietly.
             let _ = tokio::time::timeout_at(handshake_deadline, forward_cancel(access, &key)).await;
@@ -454,6 +466,7 @@ mod tests {
             sql_log: None,
             deadline: AccessDeadline::after(Duration::from_secs(60)),
             cancel_targets: Mutex::default(),
+            descriptor_wanted: Notify::new(),
         }
     }
 
@@ -549,6 +562,7 @@ mod tests {
             sql_log: None,
             deadline: AccessDeadline::after(Duration::from_secs(60)),
             cancel_targets: Mutex::default(),
+            descriptor_wanted: Notify::new(),
         };
         let key = CancelKey::parse(b"\0\0\x30\x39\xde\xad\xbe\xef").unwrap();
         let first_server = "[::1]:5432".parse().unwrap();
@@ -778,6 +792,52 @@ mod tests {
 
             assert_eq!(received, b"");
             assert_eq!(asked_for_password, AUTHENTICATION_CLEARTEXT_PASSWORD);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dial_short_of_descriptors_closes_the_oldest_connection_that_has_not_logged_in() {
+        bounded(async {
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let access = Arc::new(access(&upstream));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let proxy = listener.local_addr().unwrap();
+            let (_stop, stopped) = oneshot::channel();
+            tokio::spawn(accept(
+                listener,
+                Arc::clone(&access),
+                stopped,
+                HANDSHAKE_TIMEOUT,
+                NO_CAP,
+            ));
+            let mut startup = BytesMut::new();
+            frontend::startup_message([("user", "agent")], &mut startup).unwrap();
+            let mut prompts = [[0; 9]; 2];
+            let mut clients = Vec::new();
+            for prompt in &mut prompts {
+                let mut client = TcpStream::connect(proxy).await.unwrap();
+                client.write_all(&startup).await.unwrap();
+                client.read_exact(prompt).await.unwrap();
+                clients.push(client);
+            }
+            let [mut oldest, mut newer] = <[TcpStream; 2]>::try_from(clients).unwrap();
+
+            access.descriptor_wanted.notify_one();
+            let received = read_until_closed(&mut oldest).await;
+            let mut password = BytesMut::new();
+            frontend::password_message(RUN_TOKEN.as_bytes(), &mut password).unwrap();
+            newer.write_all(&password).await.unwrap();
+            let _server = accept_login(&upstream).await;
+            let mut logged_in = [0; 15];
+            newer.read_exact(&mut logged_in).await.unwrap();
+
+            assert_eq!(prompts, [AUTHENTICATION_CLEARTEXT_PASSWORD; 2]);
+            assert_eq!(received, b"");
+            assert_eq!(
+                logged_in[..],
+                [&AUTHENTICATION_OK[..], &READY_FOR_QUERY].concat()
+            );
         })
         .await;
     }

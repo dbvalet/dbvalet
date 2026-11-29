@@ -13,12 +13,15 @@ use postgres_protocol::message::backend::{BACKEND_KEY_DATA_TAG, READY_FOR_QUERY_
 use postgres_protocol::message::{backend, frontend};
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
 
 use super::client::CancelKey;
-use super::{Access, ENCRYPTION_REQUEST_LEN, ERROR_RESPONSE_TAG, NEGOTIATE_PROTOCOL_VERSION_TAG};
+use super::{
+    Access, DIAL_RETRY_PAUSE, ENCRYPTION_REQUEST_LEN, ERROR_RESPONSE_TAG,
+    NEGOTIATE_PROTOCOL_VERSION_TAG, out_of_descriptors,
+};
 use crate::endpoint::ChannelBinding as ChannelBindingMode;
 use crate::tls;
 
@@ -70,7 +73,7 @@ pub(super) async fn connect_upstream<'a>(
     let mut first_err = None;
     let mut tcp = None;
     for host in endpoint.dial_hosts() {
-        match TcpStream::connect((host, endpoint.port())).await {
+        match dial(access, (host, endpoint.port())).await {
             Ok(stream) => {
                 tcp = Some(stream);
                 break;
@@ -174,7 +177,7 @@ pub(super) async fn forward_cancel(
     let Some(address) = address else {
         return Ok(());
     };
-    let tcp = TcpStream::connect(address).await.map_err(failed)?;
+    let tcp = dial(access, address).await.map_err(failed)?;
     let (mut server, _) = negotiate_upstream_tls(tcp, access).await?;
     server
         .write_all(key.cancel_request().expose_secret())
@@ -185,6 +188,20 @@ pub(super) async fn forward_cancel(
         .await
         .map_err(failed)?;
     Ok(())
+}
+
+/// Dials `address`. While the proxy is out of descriptors, asks the accept loop to close an
+/// idle handshake and tries again, until the caller's handshake deadline.
+async fn dial(access: &Access, address: impl ToSocketAddrs + Copy) -> io::Result<TcpStream> {
+    loop {
+        match TcpStream::connect(address).await {
+            Err(err) if out_of_descriptors(&err) => {
+                access.descriptor_wanted.notify_one();
+                tokio::time::sleep(DIAL_RETRY_PAUSE).await;
+            }
+            dialed => return dialed,
+        }
+    }
 }
 
 /// Records where `key`'s session runs. `None` when another live session already holds the
@@ -595,6 +612,7 @@ mod tests {
             sql_log: None,
             deadline: AccessDeadline::after(LOOPBACK_TIMEOUT),
             cancel_targets: Mutex::default(),
+            descriptor_wanted: tokio::sync::Notify::new(),
         }
     }
 
