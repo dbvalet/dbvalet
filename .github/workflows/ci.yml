@@ -113,7 +113,7 @@ jobs:
         run: >-
           dbus-run-session -- bash tests/with-test-keyring.sh
           'cargo test --locked --test e2e_init_fresh -- --ignored'
-          '(sleep 45; pkill -KILL -x gnome-keyring-d) & cargo test --locked --test e2e -- --ignored'
+          'cargo test --locked --test e2e -- --ignored'
           'bash tests/run-tls-e2e.sh "$POSTGRES_MAJOR"'
 
   e2e-pg14:
