@@ -109,6 +109,14 @@ pub enum SourceError {
     PushExpiry { login: String, reason: String },
     #[error("couldn't list the expired temporary logins: {reason}")]
     ListExpiredLogins { reason: String },
+    #[error(
+        "stopped sweeping `{alias}`, because its admin connection may still be acting as a \
+         temporary login: {not_reached} wait for the next sweep"
+    )]
+    SweepStopped {
+        alias: DatabaseAlias,
+        not_reached: String,
+    },
     #[error(transparent)]
     Ledger(#[from] LedgerError),
     #[error("the OS random number generator failed")]

@@ -25,10 +25,12 @@ mod connect;
 mod doctor;
 mod group_role;
 mod init;
+mod teardown;
 use connect::{connect, connect_with_cancel_tls};
 pub use doctor::{Check, doctor};
 use group_role::{AdminGrants, GroupRoleStatus, inspect_group_role, read_admin_grants};
 pub use init::{InitError, InitReport, init};
+use teardown::DropFailure;
 
 /// For the whole admin connection: TCP, startup, authentication and its first setting.
 const ADMIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,25 +81,42 @@ impl CredentialSource for DirectSource {
                 return Ok(report);
             }
         };
-        let client =
-            connect(&self.alias, &self.admin)
-                .await
-                .map_err(|reason| SourceError::Connect {
-                    alias: self.alias.clone(),
-                    reason,
-                })?;
+        let connect_failed = |reason| SourceError::Connect {
+            alias: self.alias.clone(),
+            reason,
+        };
+        let client = connect(&self.alias, &self.admin)
+            .await
+            .map_err(connect_failed)?;
+        teardown::prepare_session(&client)
+            .await
+            .map_err(connect_failed)?;
 
         // Pass (b) leaves every login with an entry alone. This alias's entries are pass (a)'s.
         // Another alias's are that alias's sweep's, which connects to the database holding the
         // login's objects and never has its entries locked by this sweep.
         let mut has_entry = BTreeSet::new();
-        for listed in listed {
-            has_entry.insert(listed.login.clone());
-            if listed.alias != self.alias {
+        let mut listed = listed.into_iter();
+        while let Some(next) = listed.next() {
+            has_entry.insert(next.login.clone());
+            if next.alias != self.alias {
                 continue;
             }
-            match listed.lock() {
-                Some(State::Orphan(entry)) => sweep_orphan(&client, entry, &mut report).await,
+            match next.lock() {
+                Some(State::Orphan(entry)) => {
+                    if !sweep_orphan(&client, entry, &mut report).await {
+                        let mut not_reached: Vec<String> = listed
+                            .filter(|later| later.alias == self.alias)
+                            .map(|later| format!("its ledger's login `{}`", later.login))
+                            .collect();
+                        not_reached.push("any expired logins".to_owned());
+                        report.failures.push(SourceError::SweepStopped {
+                            alias: self.alias.clone(),
+                            not_reached: not_reached.join(", "),
+                        });
+                        return Ok(report);
+                    }
+                }
                 Some(State::Held) | None => {}
                 Some(State::Unreadable(err)) => report.failures.push(err.into()),
             }
@@ -112,17 +131,31 @@ impl CredentialSource for DirectSource {
                 return Ok(report);
             }
         };
-        for row in expired {
-            let login: String = row.get(0);
-            if !is_login_name(&login) || has_entry.contains(&login) {
-                continue;
-            }
+        let mut expired = expired
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .filter(|login| is_login_name(login) && !has_entry.contains(login));
+        while let Some(login) = expired.next() {
             match drop_leftover_login(&client, &login, None).await {
                 Ok(true) => report.dropped.push(login),
                 Ok(false) => {}
-                Err(reason) => report
-                    .failures
-                    .push(SourceError::DropLeftoverLogin { login, reason }),
+                Err(failure) => {
+                    report.failures.push(SourceError::DropLeftoverLogin {
+                        login,
+                        reason: failure.reason,
+                    });
+                    if failure.connection_unusable {
+                        let not_reached: Vec<String> =
+                            expired.map(|later| format!("`{later}`")).collect();
+                        if !not_reached.is_empty() {
+                            report.failures.push(SourceError::SweepStopped {
+                                alias: self.alias.clone(),
+                                not_reached: not_reached.join(", "),
+                            });
+                        }
+                        return Ok(report);
+                    }
+                }
             }
         }
         Ok(report)
@@ -640,6 +673,9 @@ pub(super) async fn drop_login(
         reason,
     };
     let client = connect(alias, admin).await.map_err(drop_failed)?;
+    teardown::prepare_session(&client)
+        .await
+        .map_err(drop_failed)?;
     end_sessions(&client, user, role_oid)
         .await
         .map_err(drop_failed)?;
@@ -647,11 +683,12 @@ pub(super) async fn drop_login(
     execute_drop(&client, user, reassign_to)
         .await
         .map(|_| ())
-        .map_err(drop_failed)
+        .map_err(|failure| drop_failed(failure.reason))
 }
 
-/// Drops the login of an entry whose run has ended, then removes the entry.
-async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepReport) {
+/// Drops the login of an entry whose run has ended, then removes the entry. Returns false when
+/// the connection must not be used for anything else.
+async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepReport) -> bool {
     let login = entry.login().to_owned();
     match sweep_login(client, &login, entry.read_only()).await {
         Ok(None) => {}
@@ -660,17 +697,22 @@ async fn sweep_orphan(client: &Client, entry: ledger::Entry, report: &mut SweepR
             Ok(()) => report.already_gone.push(login),
             Err(err) => report.failures.push(err.into()),
         },
-        Err(reason) => report
-            .failures
-            .push(SourceError::DropLeftoverLogin { login, reason }),
+        Err(failure) => {
+            report.failures.push(SourceError::DropLeftoverLogin {
+                login,
+                reason: failure.reason,
+            });
+            return !failure.connection_unusable;
+        }
     }
+    true
 }
 
 async fn sweep_login(
     client: &Client,
     login: &str,
     read_only: Option<bool>,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<bool>, DropFailure> {
     // The creating connection may still hold its lock after dbvalet has gone away.
     // The existence check needs a fresh snapshot taken after that lock is gone.
     let ready: bool = client
@@ -696,7 +738,7 @@ async fn drop_leftover_login(
     client: &Client,
     user: &str,
     ledger_read_only: Option<bool>,
-) -> Result<bool, String> {
+) -> Result<bool, DropFailure> {
     let Some(role) = client
         .query_opt(
             "SELECT r.oid,
@@ -727,14 +769,19 @@ async fn drop_leftover_login(
         (true, _) => None,
         (false, [group]) => Some(group.as_str()),
         (false, []) => {
-            return Err("it belongs to no group role that could take over what it created".into());
+            return Err(
+                "it belongs to no group role that could take over what it created"
+                    .to_owned()
+                    .into(),
+            );
         }
         (false, _) => {
             return Err(format!(
                 "it belongs to {} group roles, so dbvalet can't tell which one should own \
                  what it created",
                 groups.len()
-            ));
+            )
+            .into());
         }
     };
     execute_drop(client, user, reassign_to).await
@@ -757,17 +804,37 @@ async fn owns_objects_here(client: &Client, role_oid: u32) -> Result<bool, Strin
         .map_err(|err| describe_sql_error(&err))
 }
 
-/// Runs [`drop_login_sql`]. Returns false when the login was already gone, as when a sweep
-/// elsewhere dropped it first.
+/// Runs [`drop_login_sql`], once the login's sessions have ended and nothing it left can block
+/// it. Returns false when the login was already gone, as when a sweep elsewhere dropped it first.
 async fn execute_drop(
     client: &Client,
     user: &str,
     reassign_to: Option<&str>,
-) -> Result<bool, String> {
-    let Err(err) = client
-        .batch_execute(&drop_login_sql(user, reassign_to))
-        .await
-    else {
+) -> Result<bool, DropFailure> {
+    teardown::roll_back_prepared(client, user).await?;
+    let plain = client
+        .batch_execute(&drop_login_sql(user, reassign_to, false))
+        .await;
+    // The failed batch was one implicit transaction, already rolled back, so the retry starts
+    // clean. Its error is dropped: the plain error can name a schema the run chose.
+    let result = match plain {
+        Err(err) if reassign_to.is_some() && teardown::handover_may_help(client, &err) => {
+            teardown::require_plpgsql(client).await?;
+            match client
+                .batch_execute(&drop_login_sql(user, reassign_to, true))
+                .await
+            {
+                Ok(()) => Ok(()),
+                // No schema lacked CREATE, so the plain refusal was about something else.
+                Err(retry) if teardown::nothing_to_hand_over(&retry) => {
+                    Err(describe_sql_error(&err))
+                }
+                Err(retry) => Err(teardown::describe_handover_error(&retry)),
+            }
+        }
+        plain => plain.map_err(|err| describe_sql_error(&err)),
+    };
+    let Err(reason) = result else {
         return Ok(true);
     };
     let still_exists: bool = client
@@ -779,7 +846,10 @@ async fn execute_drop(
         .map_err(|err| describe_sql_error(&err))?
         .get(0);
     if still_exists {
-        Err(describe_sql_error(&err))
+        let prepared = teardown::prepared_transactions_note(client, user)
+            .await
+            .unwrap_or_else(|note| format!(". It couldn't list its prepared transactions: {note}"));
+        Err(format!("{reason}{prepared}").into())
     } else {
         Ok(false)
     }
@@ -821,19 +891,29 @@ async fn end_sessions(client: &Client, user: &str, role_oid: Option<u32>) -> Res
 /// Without a group to reassign to, as for a read-only login, everything the login owns is
 /// dropped, including anything created despite read-only defaults (such as large objects
 /// before PostgreSQL 16).
-fn drop_login_sql(user: &str, reassign_to: Option<&str>) -> String {
+///
+/// With a group, `hand_over_schemas` runs `REASSIGN OWNED` as [`teardown::schema_handover_sql`],
+/// the retry for a login whose objects sit where the group lacks CREATE. One simple query is one
+/// transaction, so a failure anywhere leaves every owner and grant as it was.
+fn drop_login_sql(user: &str, reassign_to: Option<&str>, hand_over_schemas: bool) -> String {
     let login = quote_ident(user);
     match reassign_to {
         None => format!(
             "DROP OWNED BY {login};
              DROP ROLE {login};"
         ),
-        Some(group) => format!(
-            "REASSIGN OWNED BY {login} TO {group};
-             DROP OWNED BY {login};
-             DROP ROLE {login};",
-            group = quote_ident(group)
-        ),
+        Some(group) => {
+            let reassign = if hand_over_schemas {
+                teardown::schema_handover_sql(user, group)
+            } else {
+                format!("REASSIGN OWNED BY {login} TO {}", quote_ident(group))
+            };
+            format!(
+                "{reassign};
+                 DROP OWNED BY {login};
+                 DROP ROLE {login};"
+            )
+        }
     }
 }
 
@@ -925,7 +1005,7 @@ mod tests {
 
     #[test]
     fn dropping_a_read_only_login_skips_reassign_owned() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None);
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", None, false);
         assert!(!sql.contains("REASSIGN OWNED"), "{sql}");
         assert!(
             sql.contains("DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";"),
@@ -939,7 +1019,7 @@ mod tests {
 
     #[test]
     fn dropping_a_writable_login_reassigns_owned_objects_to_its_group() {
-        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"));
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), false);
         assert!(
             sql.contains("REASSIGN OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\" TO \"dbvalet_writer\";"),
             "{sql}"
@@ -950,6 +1030,22 @@ mod tests {
         );
         assert!(
             sql.contains("DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\";"),
+            "{sql}"
+        );
+        assert!(!sql.contains("GRANT"), "{sql}");
+    }
+
+    #[test]
+    fn a_writable_login_with_objects_where_its_group_lacks_create_is_handed_over_on_the_server() {
+        let sql = drop_login_sql("dbvalet_aaaaaaaaaaaaaaaa", Some("dbvalet_writer"), true);
+        assert!(sql.starts_with("DO LANGUAGE plpgsql '"), "{sql}");
+        assert!(!sql.contains("\nREASSIGN OWNED BY"), "{sql}");
+        assert!(
+            sql.ends_with(
+                "';
+                 DROP OWNED BY \"dbvalet_aaaaaaaaaaaaaaaa\";
+                 DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\";"
+            ),
             "{sql}"
         );
     }

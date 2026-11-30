@@ -86,6 +86,16 @@ jobs:
             "psql (PostgreSQL) ${{ matrix.postgres }}."*) ;;
             *) echo "expected psql ${{ matrix.postgres }}.x, got: $version" >&2; exit 1 ;;
           esac
+      - name: Allow prepared transactions, which the teardown e2e tests leave behind
+        # A service container takes no server options, so set it and restart the server.
+        timeout-minutes: 2
+        env:
+          PGPASSWORD: e2e-throwaway
+        run: |
+          psql -h localhost -U postgres -qc 'ALTER SYSTEM SET max_prepared_transactions = 64'
+          docker restart ${{ job.services.postgres.id }}
+          until pg_isready -h localhost -U postgres; do sleep 1; done
+          test "$(psql -h localhost -U postgres -Atc 'SHOW max_prepared_transactions')" = 64
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal
