@@ -8,38 +8,40 @@ dbvalet run --role reader -- claude
 
 dbvalet gives an AI coding agent (Claude Code, Codex, Cursor, or any command) a temporary PostgreSQL login for one run:
 
-- The agent connects through a local proxy with a per-run token. The real password never enters its environment or its conversation.
-- The login is read-only unless your repository's `dbvalet.toml` allows more.
-- When the agent exits, its sessions end and the login is dropped.
-- Every run is logged locally, including the SQL it ran.
+- The agent connects through a local proxy with a per-run token. dbvalet never hands it a real password.
+- By default the login can only read: it joins a group role that `init` grants `SELECT`, and its transactions start read-only.
+- When the agent exits, dbvalet ends the login's sessions and drops it.
+- Every run is logged locally, including the SQL it sent.
 
 **Status: not usable yet.** First release planned for December 2026.
 
 ## Install
 
-There's no release yet, so build it from source, with a Rust toolchain at least as new as the `rust-version` in [`Cargo.toml`](Cargo.toml).
+dbvalet runs on macOS and Linux. There's no release yet, so build it from source, with a Rust toolchain at least as new as the `rust-version` in [`Cargo.toml`](Cargo.toml). On Linux, first install the D-Bus headers (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu).
 
 ```
 cargo install --locked --git https://github.com/dbvalet/dbvalet
 ```
 
-On Linux, the build also needs the D-Bus headers (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu), and dbvalet needs a Secret Service keychain at run time, such as `gnome-keyring`. On a headless machine, start one under `dbus-run-session` and unlock it with `gnome-keyring-daemon --unlock`, as this repository's CI does.
-
-dbvalet needs PostgreSQL 15 or later.
+At run time, dbvalet keeps the admin login in the OS keychain: macOS Keychain, or a Secret Service such as `gnome-keyring` on Linux. On a headless Linux machine, start a session with `dbus-run-session`, and unlock the keyring in it with `gnome-keyring-daemon --unlock --components=secrets`, which reads the keyring password on stdin. This repository's CI does the same.
 
 ## Quick start
 
-**1. Store the admin login.** dbvalet keeps your database's admin connection string in the OS keychain (macOS Keychain, or Secret Service on Linux), under a short name such as `app`. The admin login needs to be a superuser or have `CREATEROLE`. It never goes in your repository.
+You need a PostgreSQL 15 or later database you can reach, a login for it that is a superuser or has `CREATEROLE`, and your project's Git repository as the current directory. The database owner's login is usually the right one, because `init` must be able to grant read access to your tables.
+
+**1. Store the admin login** in the keychain, under a short name such as `app`. It never goes in your repository.
 
 ```
 $ dbvalet login app
-Admin connection string for `app`: 
+Admin connection string for `app`:
 Stored the admin login for `app` in the OS keychain.
 ```
 
 Paste a connection string like `postgresql://app_admin:<password>@db.example.test:5432/app`. The prompt hides what you type. You can also pipe it in on stdin.
 
-**2. Prepare the database.** `init` creates a group role, `dbvalet_reader`, that can read the tables in the schemas you name (`public` by default; repeat `--schema` for more). It also writes `dbvalet.toml`.
+dbvalet always reaches the database over TLS and checks its certificate against the OS trust store. For a database on your own machine without TLS, add `--allow-plaintext` to `doctor`, `init`, `run` and `gc`. It works only when the host is `localhost` or a loopback address such as `127.0.0.1` or `::1`.
+
+**2. Prepare the database.** `init` creates the group role `dbvalet_reader` and lets it read the tables in the schemas you name (`public` by default; repeat `--schema` for more). It creates `dbvalet.toml` if there's none. If there is one, it prints the entry to add to it.
 
 ```
 $ dbvalet init app
@@ -57,14 +59,14 @@ max_ttl_minutes = 480
 reader = { member_of = "dbvalet_reader", read_only = true }
 ```
 
-**3. Commit `dbvalet.toml`.** It lists the databases and roles a run may use, and how long a run may keep its login (`max_ttl_minutes`, 8 hours by default). It holds no address or password, so it's safe to commit, and a change to it shows up in review.
+**3. Commit `dbvalet.toml`.** It lists the roles a run may use, and how long a run may keep its login (`max_ttl_minutes`, 8 hours by default). It holds no address or password, and a change to it shows up in review.
 
 ```
 git add dbvalet.toml
 git commit -m "Let agents read the app database through dbvalet"
 ```
 
-**4. Check the setup.** `doctor` connects as the admin login and checks what a run needs. A failed check says how to fix it.
+**4. Check the setup.** `doctor` checks the stored login, the server, the admin login's rights, and each role `dbvalet.toml` lists for the database. A failed check says how to fix it.
 
 ```
 $ dbvalet doctor app
@@ -88,7 +90,7 @@ Any command works. The child gets `DATABASE_URL` and the usual `PGHOST`, `PGPORT
 
 ```
 $ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
- count 
+ count
 -------
      3
 (1 row)
@@ -100,60 +102,58 @@ $ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
 
 ```
 $ dbvalet log
-2026-11-30T10:46:18Z  dqt2jqgj5kpnxgas  app  reader  psql -c 'SELECT count(*) FROM orders'
+2026-11-30T11:01:16Z  scpoghtauhiujcuq  app  reader  psql -c 'SELECT count(*) FROM orders'
 
-$ dbvalet log dqt2jqgj5kpnxgas
-run_id: dqt2jqgj5kpnxgas
-started_at: 2026-11-30T10:46:18Z
+$ dbvalet log scpoghtauhiujcuq
+run_id: scpoghtauhiujcuq
+started_at: 2026-11-30T11:01:16Z
 database: app
 role: reader
-valid_until: 2026-11-30T11:01:18.138686Z
+valid_until: 2026-11-30T11:16:16.750697Z
 max_ttl: 480m
 sql_log: enabled
 command: psql -c 'SELECT count(*) FROM orders'
 
-2026-11-30T10:46:18Z [Q] SELECT count(*) FROM orders
+2026-11-30T11:01:16Z [Q] SELECT count(*) FROM orders
 ```
 
-The run token and the login's password never appear in it. Passwords in SQL, such as `ALTER ROLE … PASSWORD '…'`, are replaced with `[REDACTED]`, but that's a best effort. Use `dbvalet run --no-sql-log` to keep the SQL text off disk. Logs live under `$XDG_STATE_HOME/dbvalet/runs/` (or `~/.local/state/dbvalet/runs/`).
+The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, isn't recorded. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
 
-**7. Clean up after a crash.** If dbvalet itself is killed, its login stays behind for a while. `dbvalet gc` drops it, and so does the next `dbvalet run`.
+**7. Clean up after a crash.** If dbvalet itself is killed, its login stays behind. `dbvalet gc` drops it, and so does the next `dbvalet run` on that database.
 
 ```
 $ dbvalet gc
-`app`: dropped the leftover login `dbvalet_fbzoi5zvhket5sju`
+`app`: dropped the leftover login `dbvalet_f3oxlbbh7hr266nv`
 ```
-
-**A database on your own machine.** dbvalet always connects to the database with TLS and checks its certificate. For a local database without TLS, add `--allow-plaintext` to `doctor`, `init`, `run` and `gc`. It's refused for any host other than localhost.
 
 ### A role that can write
 
-Read-only is the default. To let a run write, create a group role (`NOLOGIN`) with the grants you want, and add it to `dbvalet.toml`:
+Read-only is the default. To let a run write, create a group role with `NOLOGIN` and give it the grants you want the agent to have. Then add it under `[databases.app.roles]` in `dbvalet.toml`:
 
 ```toml
 writer = { member_of = "app_writer", read_only = false }
 ```
 
-Then run `dbvalet doctor app`. It refuses a group role that is, or belongs to, a role that is a superuser, has `CREATEROLE`, `BYPASSRLS` or `REPLICATION`, or is a built-in `pg_*` role. `run` refuses one too. It also checks that the admin login can manage the role, and prints the `GRANT` to run if it can't. Start a write run with `dbvalet run --role writer -- claude`.
+Run `dbvalet doctor app` again. It fails a group role that is, or belongs to, a superuser, a role with `CREATEROLE`, `BYPASSRLS` or `REPLICATION`, or a built-in `pg_*` role, and `run` refuses one too. `doctor` also checks that the admin login holds the rights `run` needs on the group role. If it doesn't, `doctor` prints the `GRANT` to run as a superuser. Start a write run with `dbvalet run --role writer -- claude`.
 
 What a write run creates, such as a table, is handed to the group role before the login is dropped.
 
 ## What dbvalet promises
 
-- **The agent never sees a real password.** It gets a per-run token that works only against this run's proxy on `127.0.0.1`. dbvalet never prints or logs a password or a token.
-- **The login doesn't outlive the run.** It's dropped when the command exits. If the command runs past `max_ttl`, dbvalet ends its database access and drops the login, and the command keeps running. If dbvalet is killed, the login stops accepting new connections within 15 minutes, and the next `dbvalet run` or `dbvalet gc` drops it.
+- **dbvalet never hands the agent a real password.** The child gets a per-run token that works only against this run's proxy on `127.0.0.1`. dbvalet removes any `PG*` variables and `DATABASE_URL` it inherits. It never prints or logs the admin password, the temporary login's password or the token.
+- **The login doesn't outlive the run.** When the command exits, or when the run reaches `max_ttl`, dbvalet stops the proxy, ends the login's sessions and drops it. At `max_ttl` the command keeps running, without database access. If dbvalet is killed, or a drop fails, the login's password expires within 15 minutes, so it can't start new sessions, and `dbvalet gc` or the next run on that database drops it. dbvalet prints any drop that fails.
 - **Every run is logged locally,** with the time, command, role and SQL.
-- **No telemetry.** dbvalet makes no network connection except to your database.
+- **No telemetry** of any kind.
 
 ## What dbvalet doesn't do
 
-- **It doesn't block SQL.** The proxy records statements but never refuses one. The database's own permissions do the enforcement: a read run's login can only do what `dbvalet_reader` can, and a write role can still `DELETE`. Give a write role only the grants you'd give the agent.
-- **`default_transaction_read_only` only guards against accidents.** Read roles turn it on, but a session can turn it off. The group role's grants are the real limit.
-- **The proxy isn't a network boundary.** Any PostgreSQL login can change its own password, so an agent can run `ALTER ROLE CURRENT_USER PASSWORD '…'` (or `\password` in `psql`) through the proxy. It then knows a password for its own temporary login, and can connect to the database directly, skipping the proxy and the run log, until the login expires or is dropped. Whether it can reach the database directly is up to the database's network rules (`pg_hba.conf`, firewalls, security groups).
+- **It doesn't block SQL.** The proxy forwards statements without filtering them. The database's own permissions do the enforcement: the login can do what its group role is granted, plus anything granted to `PUBLIC`. A write role can still `DELETE`, so give it only the grants you'd give the agent.
+- **`default_transaction_read_only` only guards against accidents.** Read roles turn it on, but a session can turn it off. The grants are the real limit.
+- **The proxy isn't a network boundary.** Any PostgreSQL login can change its own password, so an agent can run `ALTER ROLE CURRENT_USER PASSWORD '…'` (or `\password` in `psql`) through the proxy. It then knows a password for its own temporary login, and can connect to the database directly, skipping the proxy and the run log, until the login's password expires or dbvalet drops it. A direct session it opened in that time lasts until dbvalet ends the login's sessions. The database's own network and authentication rules (`pg_hba.conf`, firewalls, security groups) decide whether the agent can reach it directly.
 
 ## Threat model
 
-dbvalet protects against the password leaking by accident: an agent that prints its environment, quotes a `.env` file or logs a connection string puts the password in its conversation, its transcript and the model provider's logs. With dbvalet there's no real password there to leak.
+dbvalet protects against the password leaking by accident: an agent that prints its environment or logs a connection string puts the password in its conversation, its transcript and the model provider's logs. dbvalet only controls what it hands the agent, so keep the real password out of files and variables the agent can already read, such as a `.env` file.
 
 It doesn't defend against a hostile process running as your OS user. The agent runs as you, so it could run `dbvalet` itself, edit `dbvalet.toml`, or read the keychain. On Linux, Secret Service gives any process in your unlocked session the stored secrets without a prompt. If you need that boundary, run the agent as a different OS user, or in a container or VM without access to your keychain.
 
@@ -161,19 +161,20 @@ It doesn't defend against a hostile process running as your OS user. The agent r
 
 - **Ctrl-C** reaches the agent too, and dbvalet waits for it to exit. A second Ctrl-C forwards `SIGTERM`, and dbvalet tears down when the agent exits, or after 5 seconds if it hasn't (then it exits with 130). Ctrl-C presses in quick succession may count as one.
 - **`SIGTERM` or `SIGHUP`**, which scripts and supervisors should send, is forwarded to the agent. dbvalet tears down when it exits, or after 5 seconds if it hasn't (then it exits with 143 or 129).
-- **If dbvalet is killed with `SIGKILL`** on Linux, the agent gets `SIGTERM`. A set-user-ID or file-capability child, or a grandchild, keeps running. On macOS, the agent keeps running. In every case it loses database access once the proxy is gone, and `dbvalet gc` or the next run drops the login.
+- **If dbvalet is killed with `SIGKILL`** on Linux, the agent gets `SIGTERM`. A set-user-ID or file-capability child, or a grandchild, keeps running. On macOS, the agent keeps running. In every case the proxy is gone, so the agent loses its database access through it, and `dbvalet gc` or the next run drops the login.
 
 ## Limits
 
 - **PostgreSQL 15 or later.** `doctor` and `run` refuse 14, which is end-of-life.
-- **PostgreSQL 19 warns about the expiring password.** The temporary login's `VALID UNTIL` is 15 minutes ahead and moves forward every 5 minutes, so with 19's default `password_expiration_warning_threshold` (7 days) clients such as `psql` print `WARNING:  role password will expire soon` on each connection. It's harmless.
-- **`dbvalet_reader` belongs to the whole PostgreSQL server, not one database.** If you run `init` on two databases of the same server, both admin logins join `dbvalet_reader`, and each can read the other database's tables if it can connect there. On a shared server, use a separate server, or a group role you create for each database.
-- **On PostgreSQL 16 and later, if a superuser created `dbvalet_reader`,** `init` can't give the admin login the rights it needs on it. A superuser, or a role holding `ADMIN OPTION` on it, has to run the `GRANT` that `init` prints.
-- **`init` covers tables the admin login creates later, not tables other roles create.** Their owners must `GRANT SELECT … TO dbvalet_reader`. `init` says how many existing tables this applies to.
+- **PostgreSQL 19 warns about the expiring password.** The login's password is set to expire up to 15 minutes ahead (never past `max_ttl`), and dbvalet moves it forward every 5 minutes. With 19's default `password_expiration_warning_threshold` of 7 days, clients such as `psql` print `WARNING:  role password will expire soon` each time they log in through the proxy. It's harmless.
+- **`dbvalet_reader` belongs to the whole PostgreSQL server, not one database.** If you run `init` on two databases of the same server, both admin logins join `dbvalet_reader`, so each can read the other database's tables if it can connect there. On a shared server, use a separate server, or a group role you create for each database.
+- **If `dbvalet_reader` already exists and the admin login lacks rights on it,** for example because a superuser created it on PostgreSQL 16 or later, `init` stops and prints the `GRANT` that a superuser, or a role holding `ADMIN OPTION` on it, must run.
+- **`init` can only grant what the admin login may grant.** It reports existing tables it couldn't make readable, and their owner must `GRANT SELECT … TO dbvalet_reader`. Tables the admin login creates later become readable automatically. Tables another role creates later need their own grant.
 - **Supabase's shared pooler (Supavisor) isn't supported.** Use the direct connection.
-- **RDS and Aurora** use certificates from Amazon's own CA, which the OS doesn't trust. Add `sslrootcert=<absolute path to Amazon's RDS CA bundle>` to the connection string you give `dbvalet login`.
+- **RDS and Aurora** use certificates from Amazon's own CA, which isn't in the OS trust store. Add `?sslrootcert=/absolute/path/to/rds-ca-bundle.pem` to the connection string you give `dbvalet login` (use `&` instead of `?` if it already has parameters).
 - **Headless Linux needs a Secret Service.** Without one, `login` and `run` fail and say to install `gnome-keyring` or run under `dbus-run-session`.
-- **Changing grants during a write run** (for example revoking the admin login's rights on the group role) can make its teardown fail. dbvalet prints the failure and keeps its record of the login, which stops accepting new connections within 15 minutes, and a later `gc` tries again.
-- **A write run can block its own drop** in two ways: by preparing a transaction after `SET ROLE` to its group ([#103](https://github.com/dbvalet/dbvalet/issues/103)), or by re-granting a privilege its group holds `WITH GRANT OPTION` ([#104](https://github.com/dbvalet/dbvalet/issues/104)). The login still expires, at the latest at `max_ttl`, but a superuser may have to drop it.
+- **Changing grants during a write run** (for example, revoking the admin login's rights on the group role) can make its teardown fail. dbvalet prints the failure and keeps its record of the login, and a later `gc` tries again.
+- **A write run that prepares a transaction after `SET ROLE` to its group can block its own drop** ([#103](https://github.com/dbvalet/dbvalet/issues/103)). The login's password still expires, but the drop fails until a superuser rolls that transaction back.
+- **A write run that re-grants a privilege its group holds `WITH GRANT OPTION` can block its own drop** ([#104](https://github.com/dbvalet/dbvalet/issues/104)). The login's password still expires, but the drop fails until someone revokes that grant.
 
 Licensed under [Apache-2.0](LICENSE). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
