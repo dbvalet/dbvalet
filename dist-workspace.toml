@@ -26,3 +26,8 @@ github-attestations = true
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
 "actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"
+
+# D-Bus headers required by libdbus-sys when building Linux release binaries.
+[dist.dependencies.apt]
+libdbus-1-dev = { stage = ["build"] }
+pkg-config = { stage = ["build"] }
