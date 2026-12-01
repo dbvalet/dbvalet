@@ -13,7 +13,7 @@ dbvalet gives an AI coding agent (Claude Code, Codex, Cursor, or any command) a 
 - When the agent exits, dbvalet ends the login's sessions and drops it.
 - Every run is logged locally, including, by default, the SQL it sent.
 
-**Status: not usable yet.** First release planned for December 2026.
+**Pre-release.** Binary releases are coming in December 2026; install from source below.
 
 ## Install
 
@@ -176,5 +176,6 @@ It doesn't defend against a hostile process running as your OS user. The agent r
 - **Changing grants during a write run** (for example, revoking the admin login's rights on the group role) can make its teardown fail. dbvalet prints the failure and keeps its record of the login, and a later `gc` tries again.
 - **A write run that prepares a transaction after `SET ROLE` to its group can block its own drop** ([#103](https://github.com/dbvalet/dbvalet/issues/103)). The login's password still expires, but the drop fails until the transaction's owner or a superuser rolls it back.
 - **A write run that re-grants a privilege its group holds `WITH GRANT OPTION` can block its own drop** ([#104](https://github.com/dbvalet/dbvalet/issues/104)). The login's password still expires, but the drop fails until someone revokes that grant.
+- **A write run can act as another role its group holds `SET` on** ([#98](https://github.com/dbvalet/dbvalet/issues/98)). It can `SET ROLE` to that role, and teardown won't hand back objects the run creates as that role. The temporary login is still dropped.
 
 Licensed under [Apache-2.0](LICENSE). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
