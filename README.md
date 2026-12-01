@@ -13,11 +13,17 @@ dbvalet gives an AI coding agent (Claude Code, Codex, Cursor, or any command) a 
 - When the agent exits, dbvalet ends the login's sessions and drops it.
 - Every run is logged locally, including, by default, the SQL it sent.
 
-**Pre-release.** Binary releases are coming in December 2026; install from source below.
-
 ## Install
 
-dbvalet runs on macOS and Linux. There's no release yet, so build it from source, with a Rust toolchain at least as new as the `rust-version` in [`Cargo.toml`](Cargo.toml). On Linux, first install the D-Bus headers (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu).
+dbvalet runs on macOS and Linux. Install it with Homebrew:
+
+```
+brew install dbvalet/tap/dbvalet
+```
+
+Prebuilt archives with build attestations are on [GitHub Releases](https://github.com/dbvalet/dbvalet/releases).
+
+To build from source, use a Rust toolchain at least as new as the `rust-version` in [`Cargo.toml`](Cargo.toml). On Linux, install the D-Bus headers first (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu).
 
 ```
 cargo install --locked --git https://github.com/dbvalet/dbvalet
@@ -140,7 +146,7 @@ Tables and other objects the temporary login still owns are handed to the group 
 
 ## What dbvalet promises
 
-- **dbvalet never hands the agent a real password.** The child gets a per-run token that works only against this run's proxy on `127.0.0.1`. dbvalet removes any `PG*` variables and `DATABASE_URL` it inherits. dbvalet itself never prints or logs the admin password, the temporary login's password or the token. If you type the admin password into SQL or a command, the run log redacts it only on a best-effort basis.
+- **dbvalet never hands the agent a real password.** The child gets a per-run token that works only against this run's proxy on `127.0.0.1`. dbvalet removes any `PG*` variables and `DATABASE_URL` it inherits. dbvalet itself never prints or logs the admin password, the temporary login's password or the token. When the server accepts a SCRAM verifier in `CREATE ROLE`, dbvalet never sends the temporary password to the server in plain text; when a server such as Neon says it requires a plaintext password, dbvalet retries `CREATE ROLE` with that short-lived password (over TLS for remote connections), so a server configured to log DDL statements records it. If you type the admin password into SQL or a command, the run log redacts it only on a best-effort basis.
 - **The login doesn't outlive the run.** When the command exits, or when the run reaches `max_ttl`, dbvalet stops the proxy, ends the login's sessions and drops it. At `max_ttl` the command keeps running, without database access. If dbvalet is killed, or a drop fails, the login's password expires within 15 minutes, so it can't log in with it any more, and `dbvalet gc` or the next run on that database tries the drop again. dbvalet prints any drop that fails.
 - **Every run is logged locally,** with the time, command, role and SQL.
 - **No telemetry** of any kind.
@@ -170,8 +176,8 @@ It doesn't defend against a hostile process running as your OS user. The agent r
 - **`dbvalet_reader` belongs to the whole PostgreSQL server, not one database.** If you run `init` on two databases of the same server, both admin logins join `dbvalet_reader`, so each can read the other database's tables if it can connect there. On a shared server, use a separate server, or a group role you create for each database.
 - **If `dbvalet_reader` already exists and the admin login lacks rights on it,** for example because a superuser created it on PostgreSQL 16 or later, `init` stops and prints the `GRANT` that a superuser, or a role holding `ADMIN OPTION` on it, must run.
 - **`init` can only grant what the admin login may grant.** It reports existing tables it couldn't make readable, and their owner must `GRANT SELECT … TO dbvalet_reader`. Tables the admin login creates later become readable automatically. Tables another role creates later need their own grant.
-- **Supabase's shared pooler (Supavisor) isn't supported.** Use the direct connection.
-- **RDS and Aurora** use certificates from Amazon's own CA, which isn't in the OS trust store. Add `?sslrootcert=/absolute/path/to/rds-ca-bundle.pem` to the connection string you give `dbvalet login` (use `&` instead of `?` if it already has parameters).
+- **Supabase's shared pooler (Supavisor) isn't supported.** Use the direct connection (on Supabase's free plan, the direct host requires IPv6).
+- **Supabase, RDS and Aurora** use certificates from their own CAs, which aren't in the OS trust store. Download the provider's CA certificate (`prod-ca-2021.crt` from Supabase's Database SSL settings, or `global-bundle.pem` or a regional bundle from the [AWS RDS certificate bundles](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html#UsingWithRDS.SSL.RegionCertificateBundles)), then add `?sslrootcert=/absolute/path/to/downloaded-file` to the connection string you give `dbvalet login` (use `&` instead of `?` if it already has parameters).
 - **Headless Linux needs a Secret Service.** Without one, `login` and `run` fail and say to install `gnome-keyring` or run under `dbus-run-session`.
 - **Changing grants during a write run** (for example, revoking the admin login's rights on the group role) can make its teardown fail. dbvalet prints the failure and keeps its record of the login, and a later `gc` tries again.
 - **A write run that prepares a transaction after `SET ROLE` to its group can block its own drop** ([#103](https://github.com/dbvalet/dbvalet/issues/103)). The login's password still expires, but the drop fails until the transaction's owner or a superuser rolls it back.
