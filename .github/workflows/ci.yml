@@ -51,7 +51,8 @@ jobs:
   e2e:
     name: e2e (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A run that built without a cache took 3.3 minutes; the suite step has its own limit.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -101,22 +102,25 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the e2e tests
+        run: cargo test --locked --no-run --test e2e_init_fresh --test e2e --test e2e_tls
       - name: Run the e2e tests against the real Secret Service
+        # The slowest green suite took 2.6 minutes, so a hang fails here, not at the job limit.
+        timeout-minutes: 5
         # e2e_init_fresh needs a cluster where dbvalet_reader doesn't exist yet, so it runs first.
         env:
           POSTGRES_MAJOR: ${{ matrix.postgres }}
-        # The keyring password is a throwaway for this runner's empty login keyring.
         run: >-
-          dbus-run-session -- sh -c
-          'printf e2e-throwaway | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-          && cargo test --locked --test e2e_init_fresh -- --ignored
-          && cargo test --locked --test e2e -- --ignored
-          && bash tests/run-tls-e2e.sh "$POSTGRES_MAJOR"'
+          dbus-run-session -- bash tests/with-test-keyring.sh
+          'cargo test --locked --test e2e_init_fresh -- --ignored'
+          'cargo test --locked --test e2e -- --ignored'
+          'bash tests/run-tls-e2e.sh "$POSTGRES_MAJOR"'
 
   e2e-pg14:
     name: e2e (PostgreSQL 14 refusal)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A run that built without a cache took 1.2 minutes; the suite step has its own limit.
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:14
@@ -139,12 +143,14 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the PostgreSQL 14 refusal e2e tests
+        run: cargo test --locked --no-run --test e2e_pg14
       - name: Run the PostgreSQL 14 refusal e2e tests against the real Secret Service
-        # The keyring password is a throwaway for this runner's empty login keyring.
+        # The suite takes seconds; this leaves room for the keyring check before it.
+        timeout-minutes: 2
         run: >-
-          dbus-run-session -- sh -c
-          'printf e2e-throwaway | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-          && cargo test --locked --test e2e_pg14 -- --ignored'
+          dbus-run-session -- bash tests/with-test-keyring.sh
+          'cargo test --locked --test e2e_pg14 -- --ignored'
 
   deny:
     runs-on: ubuntu-latest
