@@ -7,6 +7,8 @@ mod cancel;
 mod dangerous_roles;
 mod expiry;
 mod init;
+#[cfg(target_os = "linux")]
+mod limits;
 mod login_doctor;
 mod protocol;
 mod role_default;
