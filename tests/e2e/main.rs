@@ -10,6 +10,7 @@ mod init;
 #[cfg(target_os = "linux")]
 mod limits;
 mod login_doctor;
+mod plaintext_fallback;
 mod protocol;
 mod role_default;
 mod run_log;
