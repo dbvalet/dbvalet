@@ -19,7 +19,7 @@ Fix their failures; don't argue with them.
 Follow [Microsoft's Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/). Agents read the condensed version at <https://microsoft.github.io/rust-guidelines/agents/all.txt>. Cite a guideline by its ID (`M-PANIC-ON-BUG`, `M-CONCISE-NAMES`) in reviews. The rules that matter most here:
 
 - **Errors:** `thiserror` types in the library, `anyhow` only in `main.rs`. A detected programming bug panics; anything a user can cause is an error.
-- **Secrets:** every password and token is a `secrecy` type, so it can't be printed by accident.
+- **Secrets:** every password and token is a `secrecy` type, so it can't be printed by accident. This covers dbvalet's own code, not test-only clients and readers that handle only throwaway test credentials.
 - **No weasel names:** no `Manager`, `Service`, `Factory` or `Helper`.
 - **Teardown is explicit.** `Drop` can't run async network calls, so a run ends with an explicit async teardown, and the sweep catches what it missed.
 
