@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use tokio::sync::watch;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{CancelToken, Client, NoTls};
@@ -39,6 +39,7 @@ const MINIMUM_SERVER_VERSION_NUM: i32 = 150000;
 /// From this version a CREATEROLE admin can inherit the roles it creates.
 const CREATEROLE_SELF_GRANT_VERSION_NUM: i32 = 160000;
 const LOGIN_PASSWORD_BYTES: usize = 20;
+const CREATE_LOGIN_SAVEPOINT: &str = "dbvalet_create_login";
 /// How long `pg_terminate_backend` waits for each of the login's sessions to end.
 const SESSION_END_TIMEOUT_MS: i64 = 5_000;
 /// A second pass catches a session that was still starting, so not yet listed, during the first.
@@ -183,42 +184,27 @@ impl CredentialSource for DirectSource {
             started = starting => started.map_err(mint_timed_out)??,
         };
         let password = random_base32(LOGIN_PASSWORD_BYTES).map_err(SourceError::Random)?;
-        // Only the SCRAM verifier reaches the server, so its logs never hold the password.
+        // Prefer a pre-hashed SCRAM verifier so ordinary server logs never hold the password.
         let verifier =
             postgres_protocol::password::scram_sha_256(password.expose_secret().as_bytes());
-        // The admin needs the login's privileges to end its sessions and drop what it owns:
-        // PostgreSQL 16 and later give them through createrole_self_grant, older ones through ROLE.
-        // Both make current_user the member, because teardown runs as current_user, and a role
-        // default (ALTER ROLE ... SET role) can make it differ from the connection string's user.
-        let (self_grant, admin_member) = if version_num >= CREATEROLE_SELF_GRANT_VERSION_NUM {
-            ("SET createrole_self_grant = 'inherit';", "")
-        } else {
-            ("", "ROLE CURRENT_USER")
-        };
         // Written before the login exists, so a run killed from here on leaves it to the sweep.
         let ledger_entry = ledger::create(&self.alias, &user, grant.read_only)?;
-        let read_only = if grant.read_only {
-            format!("ALTER ROLE {user} SET default_transaction_read_only = on;")
-        } else {
-            String::new()
+        let login = NewLogin {
+            user: &user,
+            valid_until: &valid_until,
+            member_of: &grant.member_of,
+            version_num,
+            read_only: grant.read_only,
         };
-        let create = format!(
-            "{self_grant}
-             CREATE ROLE {user} LOGIN PASSWORD {verifier} VALID UNTIL {valid_until}
-                 IN ROLE {group} {admin_member};
-             {read_only}",
-            verifier = quote_literal(&verifier),
-            group = quote_ident(&grant.member_of),
-        );
         // Once creation starts, give it a bounded chance to finish. On an uncertain
         // outcome the ledger stays, and the database lock protects it from the sweep.
-        tokio::time::timeout(ADMIN_MINT_TIMEOUT, async {
-            transaction.batch_execute(&create).await?;
-            transaction.commit().await
-        })
+        tokio::time::timeout(
+            ADMIN_MINT_TIMEOUT,
+            create_login(transaction, &login, &verifier, &password),
+        )
         .await
         .map_err(mint_timed_out)?
-        .map_err(create_failed)?;
+        .map_err(|err| create_failed_redacting(err, &password))?;
         // Best-effort: kept so end_sessions can still match backends by usesysid if another
         // actor drops the role. A lookup failure here shouldn't abort a run whose login already
         // exists, and the ledger entry is already on disk.
@@ -376,10 +362,146 @@ async fn lock_creation<'a>(
     Ok(transaction)
 }
 
+struct NewLogin<'a> {
+    user: &'a str,
+    valid_until: &'a str,
+    member_of: &'a str,
+    version_num: i32,
+    read_only: bool,
+}
+
+/// Creates the temporary login inside `transaction` and commits it.
+///
+/// Sends a pre-hashed SCRAM verifier first so ordinary PostgreSQL server logs never hold the
+/// password. If a managed control plane rejects the verifier and asks for a plaintext password,
+/// rolls back to a savepoint (keeping the creation lock) and retries once with the plaintext
+/// password held in a zeroized buffer.
+async fn create_login(
+    mut transaction: tokio_postgres::Transaction<'_>,
+    login: &NewLogin<'_>,
+    verifier: &str,
+    password: &SecretString,
+) -> Result<(), tokio_postgres::Error> {
+    let verifier_sql = create_login_sql(login, verifier);
+    let savepoint = transaction.savepoint(CREATE_LOGIN_SAVEPOINT).await?;
+    match savepoint.batch_execute(verifier_sql.expose_secret()).await {
+        Ok(()) => savepoint.commit().await?,
+        Err(err) if rejects_scram_verifier(&err) => {
+            savepoint.rollback().await?;
+            transaction
+                .batch_execute(&format!("RELEASE SAVEPOINT {CREATE_LOGIN_SAVEPOINT}"))
+                .await?;
+            let plaintext_sql = create_login_sql(login, password.expose_secret());
+            transaction
+                .batch_execute(plaintext_sql.expose_secret())
+                .await?;
+        }
+        Err(err) => return Err(err),
+    }
+    transaction.commit().await
+}
+
+/// Builds the `CREATE ROLE` batch directly into a pre-sized zeroized buffer so a plaintext
+/// password never sits in an unzeroized intermediate `String`.
+fn create_login_sql(login: &NewLogin<'_>, password_literal: &str) -> SecretBox<String> {
+    // The admin needs the login's privileges to end its sessions and drop what it owns:
+    // PostgreSQL 16 and later give them through createrole_self_grant, older ones through ROLE.
+    // Both make current_user the member, because teardown runs as current_user, and a role
+    // default (ALTER ROLE ... SET role) can make it differ from the connection string's user.
+    let (self_grant, admin_member) = if login.version_num >= CREATEROLE_SELF_GRANT_VERSION_NUM {
+        ("SET createrole_self_grant = 'inherit';\n", "")
+    } else {
+        ("", " ROLE CURRENT_USER")
+    };
+    let group = quote_ident(login.member_of);
+    let read_only = if login.read_only {
+        format!(
+            "\nALTER ROLE {} SET default_transaction_read_only = on;",
+            login.user
+        )
+    } else {
+        String::new()
+    };
+    let quoted_password_len =
+        password_literal.len() + password_literal.bytes().filter(|&b| b == b'\'').count() + 2;
+    let capacity = self_grant.len()
+        + "CREATE ROLE  LOGIN PASSWORD  VALID UNTIL  IN ROLE ;".len()
+        + login.user.len()
+        + quoted_password_len
+        + login.valid_until.len()
+        + group.len()
+        + admin_member.len()
+        + read_only.len();
+    let mut sql = SecretBox::new(Box::new(String::with_capacity(capacity)));
+    {
+        let buf = sql.expose_secret_mut();
+        buf.push_str(self_grant);
+        buf.push_str("CREATE ROLE ");
+        buf.push_str(login.user);
+        buf.push_str(" LOGIN PASSWORD ");
+        push_quoted_literal(buf, password_literal);
+        buf.push_str(" VALID UNTIL ");
+        buf.push_str(login.valid_until);
+        buf.push_str(" IN ROLE ");
+        buf.push_str(&group);
+        buf.push_str(admin_member);
+        buf.push(';');
+        buf.push_str(&read_only);
+    }
+    sql
+}
+
+fn push_quoted_literal(out: &mut String, text: &str) {
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+}
+
 fn create_failed(err: tokio_postgres::Error) -> SourceError {
     SourceError::CreateLogin {
         reason: describe_sql_error(&err),
     }
+}
+
+fn create_failed_redacting(err: tokio_postgres::Error, password: &SecretString) -> SourceError {
+    SourceError::CreateLogin {
+        reason: scrub_secret(describe_sql_error(&err), password),
+    }
+}
+
+/// Defensively redacts `secret` if a server or control-plane error echoes a rejected literal.
+fn scrub_secret(text: String, secret: &SecretString) -> String {
+    let raw = secret.expose_secret();
+    if raw.is_empty() {
+        return text;
+    }
+    let mut scrubbed = text;
+    if raw.contains('\'') {
+        let escaped = SecretString::from(raw.replace('\'', "''"));
+        scrubbed = scrubbed.replace(escaped.expose_secret(), "[REDACTED]");
+    }
+    scrubbed.replace(raw, "[REDACTED]")
+}
+
+/// Some managed PostgreSQL control planes intercept `CREATE ROLE` and refuse pre-hashed
+/// SCRAM verifiers, accepting only a plaintext password.
+fn rejects_scram_verifier(err: &tokio_postgres::Error) -> bool {
+    err.as_db_error()
+        .is_some_and(|db| is_plaintext_password_rejection(db.code(), db.message()))
+}
+
+fn is_plaintext_password_rejection(code: &SqlState, message: &str) -> bool {
+    matches!(
+        *code,
+        SqlState::INTERNAL_ERROR
+            | SqlState::FEATURE_NOT_SUPPORTED
+            | SqlState::INVALID_PARAMETER_VALUE
+    ) && message.to_ascii_lowercase().contains("plaintext password")
 }
 
 fn mint_timed_out(_: tokio::time::error::Elapsed) -> SourceError {
@@ -1047,6 +1169,114 @@ mod tests {
                  DROP ROLE \"dbvalet_aaaaaaaaaaaaaaaa\";"
             ),
             "{sql}"
+        );
+    }
+
+    #[test]
+    fn a_server_rejection_of_non_plaintext_passwords_triggers_fallback() {
+        let neon_message = "Received HTTP code 400 from control plane: \
+                            {\"request_id\":\"abc-123\",\"error\":\"Neon only supports being given plaintext passwords\"}";
+        assert!(is_plaintext_password_rejection(
+            &SqlState::INTERNAL_ERROR,
+            neon_message,
+        ));
+        assert!(is_plaintext_password_rejection(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            "Only Plaintext Passwords are supported",
+        ));
+        assert!(is_plaintext_password_rejection(
+            &SqlState::INVALID_PARAMETER_VALUE,
+            "CREATE ROLE requires a PLAINTEXT PASSWORD",
+        ));
+    }
+
+    #[test]
+    fn unrelated_create_role_errors_do_not_trigger_plaintext_fallback() {
+        assert!(!is_plaintext_password_rejection(
+            &SqlState::INTERNAL_ERROR,
+            "cache lookup failed for role 12345",
+        ));
+        assert!(!is_plaintext_password_rejection(
+            &SqlState::INSUFFICIENT_PRIVILEGE,
+            "permission denied: plaintext password",
+        ));
+        assert!(!is_plaintext_password_rejection(
+            &SqlState::DUPLICATE_OBJECT,
+            "role already exists (plaintext password)",
+        ));
+        assert!(!is_plaintext_password_rejection(
+            &SqlState::UNDEFINED_OBJECT,
+            "role \"missing\" does not exist",
+        ));
+        assert!(!is_plaintext_password_rejection(
+            &SqlState::SYNTAX_ERROR,
+            "syntax error near plaintext password",
+        ));
+    }
+
+    #[test]
+    fn create_login_sql_holds_the_password_in_a_secret_and_matches_the_server_version() {
+        let secret = "pw'unit-secret-7a9";
+        let pg16_ro = create_login_sql(
+            &NewLogin {
+                user: "dbvalet_aaaaaaaaaaaaaaaa",
+                valid_until: "'2026-12-01T12:00:00.000000Z'",
+                member_of: "dbvalet_reader",
+                version_num: 160000,
+                read_only: true,
+            },
+            secret,
+        );
+        assert!(!format!("{pg16_ro:?}").contains(secret));
+        assert!(!format!("{pg16_ro:?}").contains("pw''unit-secret-7a9"));
+        assert_eq!(
+            pg16_ro.expose_secret(),
+            "SET createrole_self_grant = 'inherit';\n\
+             CREATE ROLE dbvalet_aaaaaaaaaaaaaaaa LOGIN PASSWORD 'pw''unit-secret-7a9' \
+             VALID UNTIL '2026-12-01T12:00:00.000000Z' IN ROLE \"dbvalet_reader\";\n\
+             ALTER ROLE dbvalet_aaaaaaaaaaaaaaaa SET default_transaction_read_only = on;"
+        );
+
+        let pg15_rw = create_login_sql(
+            &NewLogin {
+                user: "dbvalet_aaaaaaaaaaaaaaaa",
+                valid_until: "'2026-12-01T12:00:00.000000Z'",
+                member_of: "dbvalet_writer",
+                version_num: 150008,
+                read_only: false,
+            },
+            "SCRAM-SHA-256$4096:salt$stored:server",
+        );
+        assert_eq!(
+            pg15_rw.expose_secret(),
+            "CREATE ROLE dbvalet_aaaaaaaaaaaaaaaa LOGIN PASSWORD 'SCRAM-SHA-256$4096:salt$stored:server' \
+             VALID UNTIL '2026-12-01T12:00:00.000000Z' IN ROLE \"dbvalet_writer\" ROLE CURRENT_USER;"
+        );
+    }
+
+    #[test]
+    fn scrub_secret_redacts_raw_and_sql_escaped_passwords_from_server_errors() {
+        let password = SecretString::from("pw'echoed-secret-4c2");
+        assert_eq!(
+            scrub_secret(
+                "rejected literal 'pw''echoed-secret-4c2' (SQLSTATE XX000)".to_owned(),
+                &password,
+            ),
+            "rejected literal '[REDACTED]' (SQLSTATE XX000)"
+        );
+        assert_eq!(
+            scrub_secret(
+                "rejected raw pw'echoed-secret-4c2 (SQLSTATE XX000)".to_owned(),
+                &password,
+            ),
+            "rejected raw [REDACTED] (SQLSTATE XX000)"
+        );
+        assert_eq!(
+            scrub_secret(
+                "permission denied to create role (SQLSTATE 42501)".to_owned(),
+                &password,
+            ),
+            "permission denied to create role (SQLSTATE 42501)"
         );
     }
 }
