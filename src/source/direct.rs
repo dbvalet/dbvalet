@@ -856,7 +856,8 @@ fn new_login_name() -> Result<String, getrandom::Error> {
     ))
 }
 
-/// Ends the login's sessions, clears or reassigns what it owns, and drops it.
+/// Ends the login's sessions, clears or reassigns what it owns, and drops it. Returns whether
+/// the login still existed, as it doesn't when someone else dropped it first.
 pub(super) async fn drop_login(
     alias: &DatabaseAlias,
     admin: &AdminLogin,
@@ -864,7 +865,7 @@ pub(super) async fn drop_login(
     role_oid: Option<u32>,
     member_of: &str,
     read_only: bool,
-) -> Result<(), SourceError> {
+) -> Result<bool, SourceError> {
     let drop_failed = |reason| SourceError::DropLogin {
         login: user.to_owned(),
         reason,
@@ -879,7 +880,6 @@ pub(super) async fn drop_login(
     let reassign_to = (!read_only).then_some(member_of);
     execute_drop(&client, user, reassign_to)
         .await
-        .map(|_| ())
         .map_err(|failure| drop_failed(failure.reason))
 }
 

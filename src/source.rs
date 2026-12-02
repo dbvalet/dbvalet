@@ -21,7 +21,7 @@ use crate::proxy::Proxy;
 pub mod direct;
 
 /// How far ahead of now a login's `VALID UNTIL` is set.
-const LEASE_AHEAD: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LEASE_AHEAD: Duration = Duration::from_secs(15 * 60);
 /// A push every 5 minutes keeps two pushes in hand before a 15-minute lead runs out.
 const EXPIRY_PUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Longer than any run, and short enough that no lease's clock arithmetic overflows.
@@ -462,20 +462,34 @@ impl Lease {
 
     /// Stops the proxy, ends the login's sessions and drops it, unless max_ttl or an earlier
     /// call already did. On failure the ledger entry stays for the next sweep.
-    pub async fn end(&self) -> Result<(), SourceError> {
+    pub async fn end(&self) -> Result<Released, SourceError> {
         // Waits for a max_ttl or earlier teardown in progress, and holds the lock through this one.
         let mut live = self.live.lock().await;
         self.keep_alive.abort();
         match live.take() {
-            Some(live) => live.end().await,
-            None => Ok(()),
+            Some(live) => Ok(match live.end().await? {
+                true => Released::Dropped,
+                false => Released::AlreadyGone,
+            }),
+            None => Ok(Released::EndedEarlier),
         }
     }
 
     /// Consuming form of [`Lease::end`], called when the run finishes.
-    pub async fn release(self) -> Result<(), SourceError> {
+    pub async fn release(self) -> Result<Released, SourceError> {
         self.end().await
     }
+}
+
+/// What ending a lease did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    /// This call dropped the login.
+    Dropped,
+    /// max_ttl or an earlier call had already ended the lease, and reported how that went.
+    EndedEarlier,
+    /// Someone else, such as another machine's sweep or an admin, had already dropped the login.
+    AlreadyGone,
 }
 
 impl Drop for Lease {
@@ -487,12 +501,13 @@ impl Drop for Lease {
 }
 
 impl LiveLease {
-    async fn end(self) -> Result<(), SourceError> {
+    /// Returns whether the login still existed for this teardown to drop.
+    async fn end(self) -> Result<bool, SourceError> {
         if let Some(proxy) = self.proxy {
             proxy.stop().await;
         }
         self.active_push.close_and_cancel().await;
-        direct::drop_login(
+        let existed = direct::drop_login(
             &self.alias,
             &self.admin,
             &self.user,
@@ -502,7 +517,7 @@ impl LiveLease {
         )
         .await?;
         self.ledger_entry.remove()?;
-        Ok(())
+        Ok(existed)
     }
 }
 

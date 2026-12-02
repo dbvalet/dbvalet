@@ -42,7 +42,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -99,6 +99,10 @@ pub struct RunHeader {
     pub role: String,
     pub valid_until: String,
     pub max_ttl: Option<Duration>,
+    /// dbvalet's own process, so a reader can tell whether the run is still alive.
+    pub pid: u32,
+    /// `None` when the proxy never started listening.
+    pub proxy_port: Option<u16>,
     pub command: Vec<OsString>,
     pub sql_log: bool,
 }
@@ -112,6 +116,8 @@ impl fmt::Debug for RunHeader {
             .field("role", &self.role)
             .field("valid_until", &self.valid_until)
             .field("max_ttl", &self.max_ttl)
+            .field("pid", &self.pid)
+            .field("proxy_port", &self.proxy_port)
             .field("command", &REDACTED_SECRET)
             .field("sql_log", &self.sql_log)
             .finish()
@@ -153,6 +159,10 @@ pub struct RunSummary {
     pub database: String,
     pub role: String,
     pub command: String,
+    /// Absent from logs written before dbvalet recorded it.
+    pub pid: Option<u32>,
+    /// Absent from logs written before dbvalet recorded it.
+    pub proxy_port: Option<u16>,
 }
 
 impl fmt::Display for RunSummary {
@@ -211,9 +221,11 @@ pub struct RunLog {
 }
 
 struct RunLogInner {
+    path: PathBuf,
     file: Mutex<File>,
     secrets: RunSecrets,
     write_error_reported: AtomicBool,
+    statements_written: AtomicU64,
 }
 
 impl fmt::Debug for RunLog {
@@ -222,9 +234,14 @@ impl fmt::Debug for RunLog {
     }
 }
 
-pub fn open(header: &RunHeader, secrets: RunSecrets) -> Result<RunLog, RunLogError> {
+/// Creates the run's owner-only log file. [`RunLog::write_header`] fills in its header.
+pub fn create(
+    run_id: &str,
+    started_at: SystemTime,
+    secrets: RunSecrets,
+) -> Result<RunLog, RunLogError> {
     let dir = default_runs_dir()?;
-    open_in(&dir, header, secrets)
+    create_in(&dir, run_id, started_at, secrets)
 }
 
 pub fn list() -> Result<Vec<RunSummary>, RunLogError> {
@@ -239,6 +256,25 @@ pub fn copy_to(run_id: &str, writer: &mut impl Write) -> Result<(), RunLogError>
 }
 
 impl RunLog {
+    /// Writes the header, which must come before any statement.
+    pub fn write_header(&self, header: &RunHeader) -> Result<(), RunLogError> {
+        let header_text = format_header(header, &self.inner.secrets);
+        self.inner
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_all(header_text.as_bytes())
+            .map_err(|source| RunLogError::WriteHeader {
+                path: self.inner.path.clone(),
+                source,
+            })
+    }
+
+    /// How many statements this run's log holds, as `dbvalet log` shows them.
+    pub fn statements_written(&self) -> u64 {
+        self.inner.statements_written.load(Ordering::Relaxed)
+    }
+
     /// Redacts passwords and runtime secrets from `sql`, normalizes it onto one line,
     /// truncates if needed, and writes it to the run log file.
     pub fn statement(&self, kind: StatementKind, sql: ObservedSql<'_>) {
@@ -277,17 +313,25 @@ impl RunLog {
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(err) = file.write_all(line.as_bytes())
-            && !self
-                .inner
-                .write_error_reported
-                .swap(true, Ordering::Relaxed)
-        {
-            // Logging failures must never break or block the database relay (ADR-0002).
-            let _ = writeln!(
-                io::stderr(),
-                "dbvalet: couldn't write to the run log: {err}"
-            );
+        match file.write_all(line.as_bytes()) {
+            Ok(()) => {
+                self.inner
+                    .statements_written
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err)
+                if !self
+                    .inner
+                    .write_error_reported
+                    .swap(true, Ordering::Relaxed) =>
+            {
+                // Logging failures must never break or block the database relay (ADR-0002).
+                let _ = writeln!(
+                    io::stderr(),
+                    "dbvalet: couldn't write to the run log: {err}"
+                );
+            }
+            Err(_) => {}
         }
     }
 }
@@ -309,7 +353,12 @@ fn default_runs_dir() -> Result<PathBuf, RunLogError> {
         .ok_or(RunLogError::NoStateDir)
 }
 
-fn open_in(dir: &Path, header: &RunHeader, secrets: RunSecrets) -> Result<RunLog, RunLogError> {
+fn create_in(
+    dir: &Path,
+    run_id: &str,
+    started_at: SystemTime,
+    secrets: RunSecrets,
+) -> Result<RunLog, RunLogError> {
     DirBuilder::new()
         .recursive(true)
         .mode(DIR_MODE_OWNER_ONLY)
@@ -320,11 +369,11 @@ fn open_in(dir: &Path, header: &RunHeader, secrets: RunSecrets) -> Result<RunLog
         })?;
     let file_name = format!(
         "{}-{}{LOG_EXTENSION}",
-        format_utc_filename_prefix(header.started_at),
-        header.run_id
+        format_utc_filename_prefix(started_at),
+        run_id
     );
     let path = dir.join(file_name);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(FILE_MODE_OWNER_ONLY)
@@ -334,15 +383,13 @@ fn open_in(dir: &Path, header: &RunHeader, secrets: RunSecrets) -> Result<RunLog
             source,
         })?;
 
-    let header_text = format_header(header, &secrets);
-    file.write_all(header_text.as_bytes())
-        .map_err(|source| RunLogError::WriteHeader { path, source })?;
-
     Ok(RunLog {
         inner: Arc::new(RunLogInner {
+            path,
             file: Mutex::new(file),
             secrets,
             write_error_reported: AtomicBool::new(false),
+            statements_written: AtomicU64::new(0),
         }),
     })
 }
@@ -363,6 +410,10 @@ fn format_header(header: &RunHeader, secrets: &RunSecrets) -> String {
         &header.command[..header.command.len().min(1)]
     };
     let command = format_command(command, secrets);
+    let proxy_port = header
+        .proxy_port
+        .map(|port| format!("proxy_port: {port}\n"))
+        .unwrap_or_default();
     format!(
         "run_id: {}\n\
          started_at: {}\n\
@@ -371,13 +422,16 @@ fn format_header(header: &RunHeader, secrets: &RunSecrets) -> String {
          valid_until: {}\n\
          max_ttl: {max_ttl}\n\
          sql_log: {sql_log}\n\
+         pid: {}\n\
+         {proxy_port}\
          command: {command}\n\
          \n",
         sanitize_single_line(&header.run_id),
         format_utc_rfc3339(header.started_at),
         sanitize_single_line(header.database.as_str()),
-        sanitize_single_line(&header.role),
+        role_label(&header.role),
         sanitize_single_line(&header.valid_until),
+        header.pid,
     )
 }
 
@@ -605,9 +659,13 @@ fn read_summary(path: &Path, fallback_run_id: &str) -> io::Result<RunSummary> {
     let mut database = String::new();
     let mut role = String::new();
     let mut command = String::new();
+    let mut pid = None;
+    let mut proxy_port = None;
 
-    for line in reader.lines().take(MAX_HEADER_LINES) {
-        let line = line?;
+    for line in reader.split(b'\n').take(MAX_HEADER_LINES) {
+        // A header a crash cut short, even mid-character, still lists.
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        let line = line.strip_suffix('\r').unwrap_or(&line);
         if line.is_empty() {
             break;
         }
@@ -618,6 +676,8 @@ fn read_summary(path: &Path, fallback_run_id: &str) -> io::Result<RunSummary> {
                 "database" => database = sanitize_single_line(value),
                 "role" => role = sanitize_single_line(value),
                 "command" => command = sanitize_single_line(value),
+                "pid" => pid = value.parse().ok(),
+                "proxy_port" => proxy_port = value.parse().ok(),
                 _ => {}
             }
         }
@@ -629,7 +689,17 @@ fn read_summary(path: &Path, fallback_run_id: &str) -> io::Result<RunSummary> {
         database,
         role,
         command,
+        pid,
+        proxy_port,
     })
+}
+
+/// How a role name is shown: on one safe line, with a pasted password redacted, since
+/// dbvalet.toml names roles freely. Policy and PostgreSQL still get the exact name.
+pub(crate) fn role_label(role: &str) -> String {
+    let (redacted, _) =
+        redact_after_secret_keyword(&redact_uri_passwords(&sanitize_single_line(role)));
+    redacted
 }
 
 /// Returns whether a character can forge lines, inject terminal escapes, or reorder
@@ -761,6 +831,12 @@ mod tests {
         dir
     }
 
+    fn open_in(dir: &Path, header: &RunHeader, secrets: RunSecrets) -> Result<RunLog, RunLogError> {
+        let log = create_in(dir, &header.run_id, header.started_at, secrets)?;
+        log.write_header(header)?;
+        Ok(log)
+    }
+
     fn read_to_string(dir: &Path, run_id: &str) -> Result<String, RunLogError> {
         let mut buf = Vec::new();
         copy_to_in(dir, run_id, &mut buf)?;
@@ -780,6 +856,8 @@ mod tests {
             role: "reader".to_owned(),
             valid_until: "2026-11-26T10:30:00Z".to_owned(),
             max_ttl: Some(Duration::from_secs(480 * 60)),
+            pid: 4242,
+            proxy_port: Some(54321),
             command: command.iter().map(OsString::from).collect(),
             sql_log,
         }
@@ -1159,6 +1237,177 @@ mod tests {
         }
         assert!(displayed.contains("\\u{2029}"), "{displayed}");
         assert!(displayed.contains("\\u{2066}"), "{displayed}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_header_records_dbvalets_pid_and_the_proxy_port_and_list_reads_them_back() {
+        let dir = temp_runs_dir("pid-port");
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        let _log = open_in(&dir, &header, sample_secrets()).unwrap();
+
+        let content = read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap();
+        assert!(
+            content.contains("sql_log: enabled\npid: 4242\nproxy_port: 54321\ncommand: psql\n"),
+            "{content}"
+        );
+        let summaries = list_in(&dir).unwrap();
+        assert_eq!(summaries[0].pid, Some(4242));
+        assert_eq!(summaries[0].proxy_port, Some(54321));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v0_1_0_run_log_without_pid_or_proxy_port_lists_and_prints_unchanged() {
+        let dir = temp_runs_dir("v0-1-0-fixture");
+        fs::create_dir_all(&dir).unwrap();
+        let fixture = include_str!("../tests/fixtures/v0.1.0-run.log");
+        fs::write(
+            dir.join("20261202T150837.911779553Z-rmkbybgm3i4tlpln.log"),
+            fixture,
+        )
+        .unwrap();
+
+        let summaries = list_in(&dir).unwrap();
+        assert_eq!(
+            summaries,
+            vec![RunSummary {
+                run_id: "rmkbybgm3i4tlpln".to_owned(),
+                started_at: "2026-12-02T15:08:37Z".to_owned(),
+                database: "baseline".to_owned(),
+                role: "reader".to_owned(),
+                command: "psql -AtX -c 'SELECT 1'".to_owned(),
+                pid: None,
+                proxy_port: None,
+            }]
+        );
+        assert_eq!(read_to_string(&dir, "rmkbybgm3i4tlpln").unwrap(), fixture);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_log_left_without_its_header_lists_with_empty_fields_and_prints_nothing() {
+        let dir = temp_runs_dir("headerless");
+        let _log = create_in(
+            &dir,
+            "aaaaaaaaaaaaaaaa",
+            UNIX_EPOCH + Duration::from_secs(1_795_688_130),
+            sample_secrets(),
+        )
+        .unwrap();
+
+        let summaries = list_in(&dir).unwrap();
+        assert_eq!(
+            summaries,
+            vec![RunSummary {
+                run_id: "aaaaaaaaaaaaaaaa".to_owned(),
+                started_at: String::new(),
+                database: String::new(),
+                role: String::new(),
+                command: String::new(),
+                pid: None,
+                proxy_port: None,
+            }]
+        );
+        assert_eq!(read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap(), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_uri_shaped_role_name_is_redacted_in_the_header_and_the_start_frame() {
+        let mut header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        header.role = "postgresql://admin:pw-role-key-71@db.example/app".to_owned();
+        let frame = crate::ui::RunFrame {
+            alias: &header.database,
+            role: &header.role,
+            read_only: true,
+            port: 54321,
+            ttl: Duration::from_secs(15 * 60),
+            max_ttl: Duration::from_secs(8 * 60 * 60),
+        };
+
+        let text = format_header(&header, &sample_secrets());
+        let shown = crate::ui::format_run_start(&frame, crate::ui::StyleMode::Plain);
+
+        assert!(
+            text.contains("role: postgresql://admin:[REDACTED]@db.example/app\n"),
+            "{text}"
+        );
+        assert!(
+            shown.contains(" · postgresql://admin:[REDACTED]@db.example/app (read-only) · "),
+            "{shown}"
+        );
+        assert!(!text.contains("pw-role-key-71") && !shown.contains("pw-role-key-71"));
+    }
+
+    #[test]
+    fn a_plain_role_name_leaves_the_header_exactly_as_before() {
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+
+        assert_eq!(
+            format_header(&header, &sample_secrets()),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             started_at: 2026-11-26T10:15:30Z\n\
+             database: app\n\
+             role: reader\n\
+             valid_until: 2026-11-26T10:30:00Z\n\
+             max_ttl: 480m\n\
+             sql_log: enabled\n\
+             pid: 4242\n\
+             proxy_port: 54321\n\
+             command: psql\n\
+             \n"
+        );
+    }
+
+    #[test]
+    fn a_header_cut_short_inside_a_character_still_lists_beside_a_complete_run() {
+        let dir = temp_runs_dir("torn-header");
+        let complete = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_100, &["psql"], true);
+        let _log = open_in(&dir, &complete, sample_secrets()).unwrap();
+        // The first byte of a two-byte character, as a crash mid-write can leave it.
+        fs::write(
+            dir.join("20261126T101600.000000000Z-bbbbbbbbbbbbbbbb.log"),
+            b"run_id: bbbbbbbbbbbbbbbb\ncommand: psql -c '\xc3",
+        )
+        .unwrap();
+
+        let summaries = list_in(&dir).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].run_id, "bbbbbbbbbbbbbbbb");
+        assert_eq!(summaries[0].command, "psql -c '\u{fffd}");
+        assert_eq!(summaries[1].run_id, "aaaaaaaaaaaaaaaa");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_created_run_log_is_owner_only_before_its_header_is_written() {
+        let dir = temp_runs_dir("create-mode");
+        let _log = create_in(
+            &dir,
+            "aaaaaaaaaaaaaaaa",
+            UNIX_EPOCH + Duration::from_secs(1_795_688_130),
+            sample_secrets(),
+        )
+        .unwrap();
+
+        let path = dir.join("20261126T101530.000000000Z-aaaaaaaaaaaaaaaa.log");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_written_statement_is_counted_and_a_blank_one_is_not() {
+        let dir = temp_runs_dir("count");
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        let log = open_in(&dir, &header, sample_secrets()).unwrap();
+
+        log.statement(StatementKind::Query, ObservedSql::Text("select 1"));
+        log.statement(StatementKind::Query, ObservedSql::Text("   "));
+        log.statement(StatementKind::Parse, ObservedSql::Truncated);
+
+        assert_eq!(log.statements_written(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -661,3 +661,228 @@ fn clicolor_force_does_not_inject_ansi_into_piped_auto_output() {
         "parse error leaked ANSI: {bad_stderr:?}"
     );
 }
+
+/// How long a picker test may take from spawn to exit.
+const PICKER_RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a run answered at the database picker left behind.
+struct PickerRun {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    terminal: String,
+}
+
+/// Runs `dbvalet <global_args> run` in `dir`, with `envs`, stdin and stderr on a terminal and
+/// stdout on a pipe, and types `keys` once the database picker shows.
+fn answer_database_picker(
+    dir: &std::path::Path,
+    global_args: &[&str],
+    envs: &[(&str, &str)],
+    keys: &[u8],
+) -> PickerRun {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+
+    let deadline = Instant::now() + PICKER_RUN_LIMIT;
+    let pty = nix::pty::openpty(None, None).unwrap();
+    // Raw from the start, so a key typed before the picker reads it is still a key.
+    let mut termios = tcgetattr(&pty.slave).unwrap();
+    cfmakeraw(&mut termios);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+    let terminal_stderr = pty.slave.try_clone().unwrap();
+    let mut cmd = Command::new(DBVALET);
+    cmd.env(TEST_KEYCHAIN_VAR, "1")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm-256color")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .envs(envs.iter().copied())
+        .current_dir(dir)
+        .args(global_args)
+        .args(["run", "--", "sh", "-c", "echo child-ran"])
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(terminal_stderr));
+    let mut child = cmd.spawn().unwrap();
+    // Only the child may hold the terminal's other end, so reading it ends when the run does.
+    drop(cmd);
+
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout_pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let mut master = std::fs::File::from(pty.master);
+    let mut reader = master.try_clone().unwrap();
+    let (chunks, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        // Linux reports EIO, not EOF, once the last holder of the other end has gone.
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if chunks.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("Which database?") {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => shown.extend(chunk),
+            Err(_) => kill_and_fail(&mut child, &shown, "no picker"),
+        }
+    }
+    master.write_all(keys).unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            kill_and_fail(&mut child, &shown, "still running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        shown.extend(chunk);
+    }
+    PickerRun {
+        status,
+        stdout: stdout.join().unwrap(),
+        terminal: String::from_utf8_lossy(&shown).into_owned(),
+    }
+}
+
+fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{why}: {}", String::from_utf8_lossy(shown));
+}
+
+/// Whether `text` holds an ANSI colour or text-style sequence (`ESC [ … m`). The picker's
+/// cursor movements are other sequences and don't count.
+fn has_colour_codes(text: &str) -> bool {
+    text.split("\x1b[").skip(1).any(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+            .starts_with('m')
+    })
+}
+
+fn two_database_project(name: &str) -> std::path::PathBuf {
+    project(
+        name,
+        "[databases.cli-test-app.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
+         [databases.cli-test-analytics.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n",
+    )
+}
+
+#[test]
+fn escape_at_the_database_picker_exits_non_zero_before_the_keychain() {
+    let dir = two_database_project("cli-test-picker-escape");
+
+    let run = answer_database_picker(&dir, &[], &[], b"\x1b");
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {:?}", run.terminal);
+    assert!(
+        run.terminal.contains("no database chosen"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(
+        !run.terminal.contains("admin login"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(run.stdout.is_empty());
+}
+
+#[test]
+fn ctrl_c_at_the_database_picker_exits_non_zero_before_the_keychain() {
+    let dir = two_database_project("cli-test-picker-ctrl-c");
+
+    let run = answer_database_picker(&dir, &[], &[], b"\x03");
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {:?}", run.terminal);
+    assert!(
+        run.terminal.contains("no database chosen"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(
+        !run.terminal.contains("admin login"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(run.stdout.is_empty());
+}
+
+#[test]
+fn enter_at_the_database_picker_runs_with_the_first_database() {
+    let dir = two_database_project("cli-test-picker-enter");
+
+    let run = answer_database_picker(&dir, &[], &[], b"\r");
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {:?}", run.terminal);
+    assert!(
+        run.terminal
+            .contains("no admin login is stored for `cli-test-analytics`"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(run.stdout.is_empty());
+}
+
+#[test]
+fn down_then_enter_at_the_database_picker_runs_with_the_second_database() {
+    let dir = two_database_project("cli-test-picker-down");
+
+    let run = answer_database_picker(&dir, &[], &[], b"\x1b[B\r");
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {:?}", run.terminal);
+    assert!(
+        run.terminal
+            .contains("no admin login is stored for `cli-test-app`"),
+        "terminal: {:?}",
+        run.terminal
+    );
+    assert!(run.stdout.is_empty());
+}
+
+#[test]
+fn the_database_picker_is_coloured_unless_color_is_never() {
+    let dir = two_database_project("cli-test-picker-colour");
+
+    // CLICOLOR_FORCE makes cliclack's `console` colour unless dbvalet's own decision wins.
+    let coloured = answer_database_picker(&dir, &[], &[], b"\x1b");
+    let plain = answer_database_picker(
+        &dir,
+        &["--color=never"],
+        &[("CLICOLOR_FORCE", "1")],
+        b"\x1b",
+    );
+
+    // The picker's drawing ends with its last item, and dbvalet's own error comes after it.
+    let coloured_picker = &coloured.terminal[..coloured.terminal.rfind("cli-test-app").unwrap()];
+    let plain_picker = &plain.terminal[..plain.terminal.rfind("cli-test-app").unwrap()];
+    assert!(
+        has_colour_codes(coloured_picker),
+        "terminal: {:?}",
+        coloured.terminal
+    );
+    assert!(
+        !has_colour_codes(plain_picker),
+        "terminal: {:?}",
+        plain.terminal
+    );
+    assert!(
+        plain.terminal.contains("Which database?"),
+        "terminal: {:?}",
+        plain.terminal
+    );
+}
