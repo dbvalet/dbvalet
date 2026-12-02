@@ -352,11 +352,12 @@ fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     };
     if is_escape_string {
         // Re-quoting would double the `'` in a backslash escape such as `\'`, so a secret in
-        // nested SQL masks the whole literal, and otherwise the body keeps its escapes.
+        // nested SQL masks the whole literal, and otherwise the body keeps its escapes. Backslash
+        // escapes aren't decoded, so a body with a secret cue and any backslash fails closed.
         let lower = inner.to_ascii_lowercase();
         if lower.contains("password") || lower.contains("connection") {
             let unescaped = inner.replace("''", "'");
-            if redact_sql_inner(&unescaped, depth) != unescaped {
+            if inner.contains('\\') || redact_sql_inner(&unescaped, depth) != unescaped {
                 return format!("{}{REDACTED_SECRET}'", &slice[..opening_len]);
             }
         }
@@ -1114,6 +1115,14 @@ mod tests {
     fn a_role_password_in_nested_sql_inside_an_e_literal_is_redacted() {
         assert_eq!(
             redact_sql("SELECT dblink_exec('c', E'ALTER ROLE r PASSWORD ''synthetic-pw''')"),
+            "SELECT dblink_exec('c', E'[REDACTED]')"
+        );
+    }
+
+    #[test]
+    fn a_backslash_escaped_role_password_in_an_e_literal_is_redacted() {
+        assert_eq!(
+            redact_sql("SELECT dblink_exec('c', E'ALTER ROLE r PASSWORD \\'synthetic-pw\\'')"),
             "SELECT dblink_exec('c', E'[REDACTED]')"
         );
     }
