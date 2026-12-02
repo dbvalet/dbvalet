@@ -72,10 +72,10 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install gnome-keyring, the D-Bus headers and PostgreSQL ${{ matrix.postgres }} psql
+      - name: Install gnome-keyring, the D-Bus headers, zsh, fish and PostgreSQL ${{ matrix.postgres }} psql
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gnome-keyring dbus libdbus-1-dev pkg-config postgresql-common ca-certificates
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus libdbus-1-dev pkg-config postgresql-common ca-certificates zsh fish
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y --no-install-recommends postgresql-client-${{ matrix.postgres }}
           echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"

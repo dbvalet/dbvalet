@@ -6,21 +6,23 @@ use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 
 use crate::DatabaseAlias;
 use crate::config::{self, ConfigError};
 use crate::keychain::{self, KeychainError};
 use crate::ledger;
+use crate::ledger::LedgerError;
 use crate::policy::{self, PolicyError};
 use crate::run::{self, RunError, RunOptions};
 use crate::runlog::{self, RunLogError};
 use crate::signals::WaitOutcome;
 use crate::source::CredentialSource;
 use crate::source::direct::{self, DirectSource};
+use crate::status;
 use crate::ui::{self, ColorChoice, GcDatabaseOutcome, InitConfigOutcome, Spinner, StyleMode};
 
 const INITIAL_STDIN_CAPACITY: usize = 256;
@@ -95,7 +97,21 @@ enum Command {
     Log {
         /// The run ID to print. Omit to list recent runs.
         run_id: Option<String>,
+        /// Print the newest run's log.
+        #[arg(long, conflicts_with = "run_id")]
+        last: bool,
+        /// Output as JSON: the list of runs, or one run with its statements.
+        #[arg(long)]
+        json: bool,
     },
+    /// Show the runs still going and the orphaned logins waiting for `dbvalet gc`.
+    Status {
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a shell completion script to stdout.
+    Completions { shell: CompletionShell },
     /// Drop the temporary logins that killed runs left behind.
     ///
     /// Sweeps every database in this machine's ledger and in dbvalet.toml.
@@ -107,6 +123,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl From<CompletionShell> for clap_complete::Shell {
+    fn from(shell: CompletionShell) -> Self {
+        match shell {
+            CompletionShell::Bash => Self::Bash,
+            CompletionShell::Zsh => Self::Zsh,
+            CompletionShell::Fish => Self::Fish,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +164,8 @@ pub enum CliError {
     Run(#[from] RunError),
     #[error(transparent)]
     RunLog(#[from] RunLogError),
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
     #[error("couldn't write to stdout")]
     WriteStdout(#[source] io::Error),
     #[error("couldn't format JSON output")]
@@ -333,29 +368,18 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let outcome = run::run(&source, &options, upstream, &command).await?;
             Ok(exit_code(outcome))
         }
-        Command::Log { run_id: None } => {
-            let runs = runlog::list()?;
-            let mut stdout = io::stdout().lock();
-            if runs.is_empty() {
-                write_stdout(&mut stdout, b"No runs logged yet.\n")?;
-            } else {
-                for summary in &runs {
-                    write_stdout(&mut stdout, format!("{summary}\n").as_bytes())?;
-                }
-            }
+        Command::Log { run_id, last, json } => show_log(run_id, last, json, stdout_mode),
+        Command::Status { json } => show_status(json, stdout_mode, stderr_mode),
+        Command::Completions { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(
+                clap_complete::Shell::from(shell),
+                &mut Cli::command(),
+                "dbvalet",
+                &mut script,
+            );
+            write_stdout(&mut io::stdout().lock(), &script)?;
             Ok(ExitCode::SUCCESS)
-        }
-        Command::Log {
-            run_id: Some(run_id),
-        } => {
-            let mut stdout = io::stdout().lock();
-            match runlog::copy_to(&run_id, &mut stdout) {
-                Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
-                    Ok(ExitCode::SUCCESS)
-                }
-                Err(err) => Err(err.into()),
-            }
         }
         Command::Gc {
             allow_plaintext,
@@ -371,6 +395,89 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             .await
         }
     }
+}
+
+/// Lists recent runs, or prints one: the run `run_id`, or the newest with `last`.
+fn show_log(
+    run_id: Option<String>,
+    last: bool,
+    json: bool,
+    stdout_mode: StyleMode,
+) -> Result<ExitCode, CliError> {
+    let mut stdout = io::stdout().lock();
+    let run_id = if last {
+        let Some(newest) = runlog::newest_run_id()? else {
+            let none: &[u8] = if json {
+                b"null\n"
+            } else {
+                b"No runs logged yet.\n"
+            };
+            write_stdout(&mut stdout, none)?;
+            return Ok(ExitCode::SUCCESS);
+        };
+        Some(newest)
+    } else {
+        run_id
+    };
+    match (run_id, json) {
+        (None, true) => {
+            write_stdout(&mut stdout, ui::format_json(&runlog::list()?)?.as_bytes())?;
+        }
+        (Some(run_id), true) => {
+            write_stdout(
+                &mut stdout,
+                ui::format_json(&runlog::read(&run_id)?)?.as_bytes(),
+            )?;
+        }
+        (None, false) => {
+            let runs = runlog::list()?;
+            if runs.is_empty() {
+                write_stdout(&mut stdout, b"No runs logged yet.\n")?;
+            } else if stdout.is_terminal() {
+                let table = ui::format_run_table(&runs, SystemTime::now(), stdout_mode);
+                write_stdout(&mut stdout, table.as_bytes())?;
+            } else {
+                for summary in &runs {
+                    write_stdout(&mut stdout, format!("{summary}\n").as_bytes())?;
+                }
+            }
+        }
+        (Some(run_id), false) => match runlog::copy_to(&run_id, &mut stdout) {
+            Ok(()) => {}
+            Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(err) => return Err(err.into()),
+        },
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows each ledger entry's state. Fails when an entry couldn't be read.
+fn show_status(
+    json: bool,
+    stdout_mode: StyleMode,
+    stderr_mode: StyleMode,
+) -> Result<ExitCode, CliError> {
+    let entries = status::entries()?;
+    let rendered = if json {
+        ui::format_json(&entries)?
+    } else {
+        ui::format_status(&entries, SystemTime::now(), stdout_mode)
+    };
+    write_stdout(&mut io::stdout().lock(), rendered.as_bytes())?;
+    let mut all_read = true;
+    for entry in &entries {
+        if let Some(error) = &entry.error {
+            all_read = false;
+            if !json {
+                let _ = write!(io::stderr(), "{}", ui::format_error(error, stderr_mode));
+            }
+        }
+    }
+    Ok(if all_read {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Whether `dbvalet run` asks which database to use instead of refusing: only when there's
