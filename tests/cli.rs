@@ -566,3 +566,98 @@ fn pty_honors_color_never_no_color_dumb_term_and_does_not_erase_undrawn_spinner(
         "fast gc erased output without drawing a spinner: {gc_out:?}"
     );
 }
+
+#[test]
+fn doctor_and_gc_json_omit_pasted_credentials_in_malformed_config() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-config-secret-json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = "pw-config-json-99x";
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        format!(
+            "[databases.app]\nmax_ttl_minutes = \"postgresql://admin:{secret}@db.example.test/app\"\n\
+             [databases.app.roles]\nreader = {{ member_of = \"dbvalet_reader\", read_only = true }}\n"
+        ),
+    )
+    .unwrap();
+
+    let doctor = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["doctor", "app", "--json"])
+        .output()
+        .unwrap();
+    let doctor_stdout = String::from_utf8(doctor.stdout).unwrap();
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(
+        !doctor_stdout.contains(secret),
+        "leaked secret: {doctor_stdout}"
+    );
+    assert!(
+        !doctor_stdout.contains("postgresql://"),
+        "leaked URI: {doctor_stdout}"
+    );
+    let doctor_json: serde_json::Value = serde_json::from_str(&doctor_stdout).unwrap();
+    assert_eq!(doctor_json["passed"], false);
+
+    let gc = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["gc", "--json"])
+        .output()
+        .unwrap();
+    let gc_stdout = String::from_utf8(gc.stdout).unwrap();
+    assert_eq!(gc.status.code(), Some(1));
+    assert!(!gc_stdout.contains(secret), "leaked secret: {gc_stdout}");
+    assert!(
+        !gc_stdout.contains("postgresql://"),
+        "leaked URI: {gc_stdout}"
+    );
+    let gc_json: serde_json::Value = serde_json::from_str(&gc_stdout).unwrap();
+    assert_eq!(gc_json["ok"], false);
+}
+
+#[test]
+fn clicolor_force_does_not_inject_ansi_into_piped_auto_output() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-clicolor-force");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let gc = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("CLICOLOR_FORCE", "1")
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .arg("gc")
+        .output()
+        .unwrap();
+    assert!(gc.status.success());
+    let gc_stdout = String::from_utf8(gc.stdout).unwrap();
+    assert!(!gc_stdout.contains('\x1b'), "gc leaked ANSI: {gc_stdout:?}");
+
+    let help = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("CLICOLOR_FORCE", "1")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        !help_stdout.contains('\x1b'),
+        "help leaked ANSI: {help_stdout:?}"
+    );
+
+    let bad = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("CLICOLOR_FORCE", "1")
+        .arg("not-a-subcommand")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_stderr = String::from_utf8(bad.stderr).unwrap();
+    assert!(
+        !bad_stderr.contains('\x1b'),
+        "parse error leaked ANSI: {bad_stderr:?}"
+    );
+}

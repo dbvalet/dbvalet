@@ -13,6 +13,8 @@ const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"
 const INITIAL_DELAY: Duration = Duration::from_millis(60);
 const FRAME_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_MESSAGE_CHARS: usize = 72;
+const MIN_MESSAGE_CHARS: usize = 12;
+const SPINNER_PREFIX_COLS: usize = 2;
 const CLEAR_LINE: &str = "\r\x1b[2K";
 
 /// An animated stderr spinner that clears itself cleanly when finished or dropped.
@@ -37,7 +39,8 @@ impl Spinner {
         if !enabled {
             return Self::inert();
         }
-        let message = truncate_single_line(&message.into(), MAX_MESSAGE_CHARS);
+        let limit = spinner_message_limit();
+        let message = truncate_single_line(&message.into(), limit);
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
         let drawn = Arc::new(AtomicBool::new(false));
@@ -103,6 +106,18 @@ fn clear_if_drawn(drawn: &AtomicBool) {
         let mut stderr = io::stderr().lock();
         let _ = stderr.write_all(CLEAR_LINE.as_bytes());
         let _ = stderr.flush();
+    }
+}
+
+fn spinner_message_limit() -> usize {
+    let cols = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    match cols {
+        Some(width) => width
+            .saturating_sub(SPINNER_PREFIX_COLS)
+            .clamp(MIN_MESSAGE_CHARS, MAX_MESSAGE_CHARS),
+        None => MAX_MESSAGE_CHARS,
     }
 }
 

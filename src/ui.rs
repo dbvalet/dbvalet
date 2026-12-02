@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::Duration;
 
@@ -66,11 +66,19 @@ impl StyleMode {
     }
 
     pub fn for_stdout(choice: ColorChoice) -> Self {
-        resolve_stream(choice, anstream::AutoStream::choice(&io::stdout()))
+        resolve_stream(
+            choice,
+            io::stdout().is_terminal(),
+            anstream::AutoStream::choice(&io::stdout()),
+        )
     }
 
     pub fn for_stderr(choice: ColorChoice) -> Self {
-        resolve_stream(choice, anstream::AutoStream::choice(&io::stderr()))
+        resolve_stream(
+            choice,
+            io::stderr().is_terminal(),
+            anstream::AutoStream::choice(&io::stderr()),
+        )
     }
 
     pub fn is_styled(self) -> bool {
@@ -78,12 +86,12 @@ impl StyleMode {
     }
 }
 
-fn resolve_stream(choice: ColorChoice, detected: anstream::ColorChoice) -> StyleMode {
+fn resolve_stream(choice: ColorChoice, is_tty: bool, detected: anstream::ColorChoice) -> StyleMode {
     match choice {
         ColorChoice::Always => StyleMode::Styled,
         ColorChoice::Never => StyleMode::Plain,
         ColorChoice::Auto => {
-            if dumb_term_env() || no_color_env() {
+            if !is_tty || dumb_term_env() || no_color_env() {
                 return StyleMode::Plain;
             }
             match detected {
@@ -140,13 +148,17 @@ fn parse_color_value(value: &str) -> Option<ColorChoice> {
     }
 }
 
-/// Maps `choice` + environment (`NO_COLOR`, `TERM=dumb`) to Clap's `ColorChoice`.
+/// Maps `choice` + TTY status + environment (`NO_COLOR`, `TERM=dumb`) to Clap's `ColorChoice`.
 pub fn clap_color_choice(choice: ColorChoice) -> clap::ColorChoice {
     match choice {
         ColorChoice::Always => clap::ColorChoice::Always,
         ColorChoice::Never => clap::ColorChoice::Never,
         ColorChoice::Auto => {
-            if no_color_env() || dumb_term_env() {
+            if !io::stdout().is_terminal()
+                || !io::stderr().is_terminal()
+                || no_color_env()
+                || dumb_term_env()
+            {
                 clap::ColorChoice::Never
             } else {
                 clap::ColorChoice::Auto
@@ -580,9 +592,9 @@ pub fn format_error(err: &dyn fmt::Display, mode: StyleMode) -> String {
 }
 
 /// Formats a styled top-level error including its underlying cause chain.
-pub fn format_styled_error_chain(err: &anyhow::Error) -> String {
+pub fn format_styled_error_chain(err: &dyn std::error::Error) -> String {
     let mut out = format!("{CORAL_BOLD}✗ dbvalet:{CORAL_BOLD:#} {err}\n");
-    for cause in err.chain().skip(1) {
+    for cause in std::iter::successors(err.source(), |current| current.source()) {
         let _ = writeln!(out, "  {MUTED}caused by:{MUTED:#} {cause}");
     }
     out
@@ -764,7 +776,7 @@ mod tests {
     #[test]
     fn styled_error_chain_preserves_underlying_causes() {
         let root = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
-        let err = anyhow::Error::new(root).context("couldn't read the current directory");
+        let err = crate::cli::CliError::CurrentDirectory(root);
         let rendered = format_styled_error_chain(&err);
         assert!(rendered.contains("couldn't read the current directory"));
         assert!(rendered.contains("caused by:"));

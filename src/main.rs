@@ -21,13 +21,12 @@ fn main() -> anyhow::Result<ExitCode> {
     match runtime.block_on(cli::run(cli)) {
         Ok(code) => Ok(code),
         Err(err) => {
-            let err = anyhow::Error::from(err);
             if stderr_mode.is_styled() {
                 let _ = write!(io::stderr(), "{}", ui::format_styled_error_chain(&err));
                 Ok(ExitCode::FAILURE)
             } else {
                 // Preserve plain v0.1.0 `Error:` + `Caused by:` formatting for pipes and scripts.
-                Err(err)
+                Err(anyhow::Error::from(err))
             }
         }
     }
