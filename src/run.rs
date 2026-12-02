@@ -13,7 +13,7 @@ use crate::proxy::{self, ProxyError};
 use crate::random_base32;
 use crate::runlog::{self, RunHeader, RunLog, RunLogError, RunSecrets};
 use crate::signals::{self, RunSignals, SIGNAL_WAIT_TIMEOUT, WaitOutcome};
-use crate::source::{CredentialSource, LEASE_AHEAD, Lease, MintOutcome, SourceError};
+use crate::source::{CredentialSource, LEASE_AHEAD, Lease, MintOutcome, Released, SourceError};
 use crate::ui::{self, RunFrame, Spinner, StyleMode};
 
 const RUN_TOKEN_BYTES: usize = 20;
@@ -64,8 +64,17 @@ pub async fn run<S: CredentialSource>(
 ) -> Result<WaitOutcome, RunError> {
     assert!(!command.is_empty(), "run needs a command");
     let started = Instant::now();
-    for err in source.sweep().await?.failures {
-        let _ = writeln!(io::stderr(), "dbvalet: {err}");
+    let spin = options.chrome.is_some_and(StyleMode::is_styled);
+    let progress = format!("Connecting to `{}`…", options.database);
+    let mut spinner = Spinner::start(progress.clone(), spin);
+    let swept = source.sweep().await?;
+    if !swept.failures.is_empty() {
+        // A warning needs the line the spinner draws on.
+        spinner.finish().await;
+        for err in swept.failures {
+            let _ = writeln!(io::stderr(), "dbvalet: {err}");
+        }
+        spinner = Spinner::start(progress, spin);
     }
     // Install signal handlers before minting so SIGINT, SIGTERM or SIGHUP can't kill
     // dbvalet while CREATE ROLE is in flight and release the ledger lock early.
@@ -73,10 +82,6 @@ pub async fn run<S: CredentialSource>(
     if let Some(signal) = signals.poll_pending().await {
         return Ok(WaitOutcome::SignalledBeforeSpawn(signal));
     }
-    let spinner = Spinner::start(
-        format!("Creating a temporary login on `{}`…", options.database),
-        options.chrome.is_some_and(StyleMode::is_styled),
-    );
     let lease = match source
         .mint(options.grant, options.max_ttl, signals.next_signal())
         .await?
@@ -93,18 +98,17 @@ pub async fn run<S: CredentialSource>(
         }
         None => run_child(&mut signals, &lease, options, upstream, command, spinner).await,
     };
-    match lease.release().await {
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "dbvalet: {err}");
-        }
-        Ok(()) => {
-            if let (Some(mode), Ok((_, sql_log))) = (options.chrome, &finished) {
-                let queries = sql_log.as_ref().map(RunLog::statements_written);
-                let receipt =
-                    ui::format_run_receipt(&login, queries, started.elapsed(), &run_id, mode);
-                let _ = write!(io::stderr(), "{receipt}");
-            }
-        }
+    let released = lease.release().await;
+    if let Err(err) = &released {
+        let _ = writeln!(io::stderr(), "dbvalet: {err}");
+    }
+    // Only a drop this release made, after the child was seen to exit, earns the receipt.
+    if let (Some(mode), Ok(Released::Dropped), Ok((WaitOutcome::Exited(_), sql_log))) =
+        (options.chrome, &released, &finished)
+    {
+        let queries = sql_log.as_ref().map(RunLog::statements_written);
+        let receipt = ui::format_run_receipt(&login, queries, started.elapsed(), &run_id, mode);
+        let _ = write!(io::stderr(), "{receipt}");
     }
     finished.map(|(outcome, _)| outcome)
 }
@@ -152,8 +156,8 @@ async fn run_child(
     {
         Ok(proxy) => proxy,
         Err(err) => {
-            // The proxy's error is the one to report; the header only records the attempt.
-            let _ = run_log.write_header(&header);
+            // A header that can't be written stays the error to report, as before the split.
+            run_log.write_header(&header)?;
             return Err(err.into());
         }
     };
@@ -161,6 +165,7 @@ async fn run_child(
     lease.attach_proxy(proxy).await;
     header.proxy_port = Some(port);
     run_log.write_header(&header)?;
+    let sql_log = options.sql_log.then_some(run_log);
     // The child owns the terminal from its spawn on, so the spinner is gone before then.
     spinner.finish().await;
     if let Some(mode) = options.chrome {
@@ -183,7 +188,7 @@ async fn run_child(
             signal.name()
         );
     }
-    finished.map(|outcome| (outcome, options.sql_log.then_some(run_log)))
+    finished.map(|outcome| (outcome, sql_log))
 }
 
 async fn spawn_and_wait(

@@ -609,6 +609,8 @@ pub fn format_run_start(frame: &RunFrame<'_>, mode: StyleMode) -> String {
     } else {
         "read-write"
     };
+    // dbvalet.toml names roles freely, so one can't break the line or steer the terminal.
+    let role = crate::runlog::sanitize_single_line(role);
     let ttl = format_ttl(*ttl);
     let max_ttl = format_ttl(*max_ttl);
     match mode {
@@ -887,6 +889,24 @@ mod tests {
         let styled = format_run_start(&frame, StyleMode::Styled);
         assert!(styled.contains(&format!("{AMBER}writer (read-write){AMBER:#}")));
         assert!(styled.contains("ttl 90s (max 90s)"));
+    }
+
+    #[test]
+    fn the_run_start_frame_escapes_control_characters_in_a_role_name() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let frame = RunFrame {
+            alias: &alias,
+            role: "ops\x1b[31m\nforged",
+            read_only: true,
+            port: 54321,
+            ttl: Duration::from_secs(15 * 60),
+            max_ttl: Duration::from_secs(8 * 60 * 60),
+        };
+
+        assert_eq!(
+            format_run_start(&frame, StyleMode::Plain),
+            "╭ dbvalet  app · ops\\u{1b}[31m forged (read-only) · 127.0.0.1:54321 · ttl 15m (max 8h)\n"
+        );
     }
 
     #[test]

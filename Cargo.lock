@@ -459,6 +459,7 @@ dependencies = [
  "bytes",
  "clap",
  "cliclack",
+ "console",
  "dbus-secret-service-keyring-store",
  "fallible-iterator",
  "getrandom 0.4.3",

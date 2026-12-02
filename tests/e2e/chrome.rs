@@ -1,21 +1,30 @@
 //! `dbvalet run`'s start frame and receipt: on a terminal's stderr only, never on stdout.
 
 use std::io::Read;
-use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::support::{
-    DBVALET, SUPERUSER_URL, project_with_reader, run_in, superuser_sql, sweeping, text,
+    DBVALET, SUPERUSER_URL, printed, project_with_reader, run_in, superuser_count, superuser_sql,
+    sweeping, sweeping_alone, text,
 };
 
-/// Runs `dbvalet <args>` in `dir` with stdin and stderr on a terminal and stdout on a pipe.
-/// Returns the exit status, stdout's bytes, and what the terminal showed.
-fn run_on_terminal(
-    dir: &Path,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> (ExitStatus, Vec<u8>, String) {
-    let _sweeping = sweeping();
+/// How long a run on a terminal may take before the test kills it and fails.
+const TERMINAL_RUN_LIMIT: Duration = Duration::from_secs(45);
+
+/// What a run on a terminal left behind.
+struct TerminalRun {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    terminal: String,
+}
+
+/// Runs `dbvalet <args>` in `dir`, with `envs`, stdin and stderr on a terminal and stdout on a
+/// pipe. The caller holds the sweep lock the run needs.
+fn run_on_terminal(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> TerminalRun {
+    let deadline = Instant::now() + TERMINAL_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
     let terminal_stderr = pty.slave.try_clone().unwrap();
     let mut run = Command::new(DBVALET);
@@ -32,19 +41,91 @@ fn run_on_terminal(
     let mut child = run.spawn().unwrap();
     // Only the child may hold the terminal's other end, so reading it ends when the run does.
     drop(run);
-    let mut stdout = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    let mut shown = Vec::new();
-    // Linux reports EIO, not EOF, once the last holder of the other end has gone.
-    let _ = std::fs::File::from(pty.master).read_to_end(&mut shown);
-    let status = child.wait().unwrap();
-    (status, stdout, String::from_utf8_lossy(&shown).into_owned())
+    // Both are read while the run goes on, so neither can fill up and stall it.
+    let stdout = read_in_background(child.stdout.take().unwrap());
+    let terminal = read_in_background(std::fs::File::from(pty.master));
+    let status = wait_until(&mut child, deadline);
+    let collect = |bytes: mpsc::Receiver<Vec<u8>>| {
+        bytes
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the run's output stayed open after it exited")
+    };
+    TerminalRun {
+        status,
+        stdout: collect(stdout),
+        terminal: String::from_utf8_lossy(&collect(terminal)).into_owned(),
+    }
 }
+
+fn read_in_background(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // Linux reports EIO, not EOF, once the last holder of a terminal's other end has gone.
+        let _ = from.read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    receiver
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("still running after {TERMINAL_RUN_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `text` without PostgreSQL 19's login-time warning that the temporary login's password
+/// expires soon, which psql prints for every run. Any other text stays.
+fn without_expiry_warning(text: &str) -> String {
+    const WARNING: &str = "WARNING:  role password will expire soon";
+    let mut kept = String::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let is_warning = line.trim_end_matches(['\r', '\n']) == WARNING;
+        let detail_follows = lines.peek().is_some_and(|next| {
+            let next = next.trim_end_matches(['\r', '\n']);
+            next.starts_with("DETAIL:  The password for role \"dbvalet_")
+                && next.ends_with(" minutes.")
+        });
+        if is_warning && detail_follows {
+            lines.next();
+        } else {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
+#[test]
+fn only_the_password_expiry_warning_and_its_detail_are_left_out() {
+    assert_eq!(
+        without_expiry_warning(
+            "WARNING:  role password will expire soon\r\n\
+             DETAIL:  The password for role \"dbvalet_aaaaaaaaaaaaaaaa\" will expire in 14 minutes.\r\n\
+             child-end\r\n"
+        ),
+        "child-end\r\n"
+    );
+    assert_eq!(
+        without_expiry_warning("WARNING:  role password will expire soon\nsomething else\n"),
+        "WARNING:  role password will expire soon\nsomething else\n"
+    );
+}
+
+/// A child that marks on stderr when it starts and ends, around one query.
+const MARKED_CHILD: [&str; 3] = [
+    "sh",
+    "-c",
+    "echo child-start >&2; psql -AtX -c 'SELECT 1'; echo child-end >&2",
+];
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
@@ -55,7 +136,40 @@ fn a_piped_run_writes_only_the_childs_output_and_nothing_to_stderr() {
 
     assert!(output.status.success(), "stderr: {}", text(&output.stderr));
     assert_eq!(output.stdout, b"1\n");
-    assert_eq!(output.stderr, b"");
+    assert_eq!(without_expiry_warning(&text(&output.stderr)), "");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_run_log_header_records_dbvalets_pid_and_the_port_the_child_was_given() {
+    let dir = project_with_reader("e2e-chrome-pid-port");
+
+    let output = run_in(
+        &dir,
+        &[
+            "sh",
+            "-c",
+            "echo \"login=$PGUSER\"; echo \"port=$PGPORT\"; echo \"parent=$PPID\"",
+        ],
+    );
+    let stdout = text(&output.stdout);
+    let run_id = printed(&stdout, "login").strip_prefix("dbvalet_").unwrap();
+    let log = Command::new(DBVALET)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["log", run_id])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "stderr: {}", text(&output.stderr));
+    assert!(
+        text(&log.stdout).contains(&format!(
+            "pid: {}\nproxy_port: {}\n",
+            printed(&stdout, "parent"),
+            printed(&stdout, "port")
+        )),
+        "log: {}",
+        text(&log.stdout)
+    );
 }
 
 #[test]
@@ -63,21 +177,16 @@ fn a_piped_run_writes_only_the_childs_output_and_nothing_to_stderr() {
 fn on_a_terminal_the_frame_and_receipt_go_to_stderr_around_the_childs_output() {
     let dir = project_with_reader("e2e-chrome-plain");
 
-    let (status, stdout, shown) = run_on_terminal(
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
         &dir,
-        &[
-            "run",
-            "--allow-plaintext",
-            "--",
-            "sh",
-            "-c",
-            "echo child-start >&2; psql -AtX -c 'SELECT 1'; echo child-end >&2",
-        ],
+        &[&["run", "--allow-plaintext", "--"], &MARKED_CHILD[..]].concat(),
         &[("NO_COLOR", "1")],
     );
 
-    assert!(status.success(), "terminal: {shown}");
-    assert_eq!(stdout, b"1\n");
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    assert_eq!(run.stdout, b"1\n");
     assert!(!shown.contains('\x1b'), "terminal: {shown:?}");
     let (before, rest) = shown.split_once("child-start\r\n").unwrap();
     let (during, after) = rest.split_once("child-end\r\n").unwrap();
@@ -89,7 +198,7 @@ fn on_a_terminal_the_frame_and_receipt_go_to_stderr_around_the_childs_output() {
         before.ends_with(" · ttl 15m (max 8h)\r\n"),
         "terminal: {shown:?}"
     );
-    assert_eq!(during, "");
+    assert_eq!(without_expiry_warning(during), "");
     assert!(
         after.starts_with("╰ dbvalet  dropped dbvalet_"),
         "terminal: {shown:?}"
@@ -100,33 +209,85 @@ fn on_a_terminal_the_frame_and_receipt_go_to_stderr_around_the_childs_output() {
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn on_a_terminal_the_frame_and_receipt_are_styled_unless_color_is_never() {
+fn on_a_terminal_a_styled_run_draws_nothing_while_the_child_runs() {
     let dir = project_with_reader("e2e-chrome-styled");
-    let args = [
-        "run",
-        "--allow-plaintext",
-        "--",
-        "psql",
-        "-AtX",
-        "-c",
-        "SELECT 1",
-    ];
 
-    let (styled_status, styled_stdout, styled) = run_on_terminal(&dir, &args, &[]);
-    let (never_status, never_stdout, never) =
-        run_on_terminal(&dir, &[&["--color=never"], &args[..]].concat(), &[]);
-
-    assert!(styled_status.success(), "terminal: {styled}");
-    assert_eq!(styled_stdout, b"1\n");
-    assert!(styled.contains('\x1b'), "terminal: {styled:?}");
-    assert!(styled.contains("dropped"), "terminal: {styled:?}");
-    assert!(never_status.success(), "terminal: {never}");
-    assert_eq!(never_stdout, b"1\n");
-    assert!(!never.contains('\x1b'), "terminal: {never:?}");
-    assert!(
-        never.starts_with("╭ dbvalet  e2e-chrome-styled"),
-        "terminal: {never:?}"
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[&["run", "--allow-plaintext", "--"], &MARKED_CHILD[..]].concat(),
+        &[],
     );
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    assert_eq!(run.stdout, b"1\n");
+    let (before, rest) = shown.split_once("child-start\r\n").unwrap();
+    let (during, after) = rest.split_once("child-end\r\n").unwrap();
+    assert!(before.contains('\x1b'), "terminal: {shown:?}");
+    assert!(before.contains("dbvalet"), "terminal: {shown:?}");
+    assert_eq!(without_expiry_warning(during), "");
+    assert!(after.contains("dropped"), "terminal: {shown:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn on_a_terminal_color_never_gives_a_plain_frame_and_receipt() {
+    let dir = project_with_reader("e2e-chrome-never");
+
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "--color=never",
+            "run",
+            "--allow-plaintext",
+            "--",
+            "psql",
+            "-AtX",
+            "-c",
+            "SELECT 1",
+        ],
+        &[],
+    );
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    assert_eq!(run.stdout, b"1\n");
+    assert!(!shown.contains('\x1b'), "terminal: {shown:?}");
+    assert!(
+        shown.starts_with("╭ dbvalet  e2e-chrome-never"),
+        "terminal: {shown:?}"
+    );
+    assert!(shown.contains("╰ dbvalet  dropped"), "terminal: {shown:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn on_a_terminal_a_run_without_a_sql_log_leaves_the_count_out_of_the_receipt() {
+    let dir = project_with_reader("e2e-chrome-no-sql-log");
+
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--no-sql-log",
+            "--allow-plaintext",
+            "--",
+            "psql",
+            "-AtX",
+            "-c",
+            "SELECT 1",
+        ],
+        &[("NO_COLOR", "1")],
+    );
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    let (_, receipt) = shown.split_once("╰ dbvalet  dropped dbvalet_").unwrap();
+    assert!(!receipt.contains("quer"), "terminal: {shown:?}");
+    assert!(receipt.contains("  (dbvalet log "), "terminal: {shown:?}");
 }
 
 #[test]
@@ -134,7 +295,8 @@ fn on_a_terminal_the_frame_and_receipt_are_styled_unless_color_is_never() {
 fn quiet_on_a_terminal_prints_neither_the_frame_nor_the_receipt() {
     let dir = project_with_reader("e2e-chrome-quiet");
 
-    let (status, stdout, shown) = run_on_terminal(
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
         &dir,
         &[
             "run",
@@ -149,19 +311,28 @@ fn quiet_on_a_terminal_prints_neither_the_frame_nor_the_receipt() {
         &[],
     );
 
-    assert!(status.success(), "terminal: {shown}");
-    assert_eq!(stdout, b"1\n");
-    assert_eq!(shown, "");
+    assert!(run.status.success(), "terminal: {}", run.terminal);
+    assert_eq!(run.stdout, b"1\n");
+    assert_eq!(without_expiry_warning(&run.terminal), "");
+}
+
+/// A child that prints its login, makes it own `database` so its DROP ROLE fails at teardown,
+/// and exits 7.
+fn child_owning_a_database(database: &str) -> String {
+    format!(
+        "echo login=$PGUSER; psql '{SUPERUSER_URL}' -qAtX \
+         -c \"CREATE DATABASE {database} OWNER \\\"$PGUSER\\\"\"; exit 7"
+    )
 }
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn quiet_on_a_terminal_still_prints_a_failed_teardown_and_no_receipt() {
+fn quiet_on_a_terminal_still_prints_a_failed_drop_and_no_receipt() {
     let dir = project_with_reader("e2e-chrome-quiet-fail");
-    superuser_sql("DROP DATABASE IF EXISTS e2e_chrome_owned;");
+    superuser_sql("DROP DATABASE IF EXISTS e2e_chrome_owned_quiet;");
 
-    // A database the login owns makes DROP ROLE fail at teardown.
-    let (status, stdout, shown) = run_on_terminal(
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
         &dir,
         &[
             "run",
@@ -170,21 +341,118 @@ fn quiet_on_a_terminal_still_prints_a_failed_teardown_and_no_receipt() {
             "--",
             "sh",
             "-c",
-            &format!(
-                "echo login=$PGUSER; psql '{SUPERUSER_URL}' -qAtX \
-                 -c \"CREATE DATABASE e2e_chrome_owned OWNER \\\"$PGUSER\\\"\""
-            ),
+            &child_owning_a_database("e2e_chrome_owned_quiet"),
         ],
         &[],
     );
-    let stdout = text(&stdout);
-    let login = stdout.trim().strip_prefix("login=").unwrap();
+    let stdout = text(&run.stdout);
+    let login = printed(&stdout, "login");
+    let logins_left = superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login);
     // DROP DATABASE can't share a batch, which runs as one transaction.
-    superuser_sql("DROP DATABASE e2e_chrome_owned;");
-    superuser_sql(&format!("DROP ROLE IF EXISTS \"{login}\";"));
+    superuser_sql("DROP DATABASE e2e_chrome_owned_quiet;");
+    superuser_sql(&format!("DROP ROLE \"{login}\";"));
 
-    assert!(status.success(), "terminal: {shown}");
-    assert!(shown.contains("dbvalet: "), "terminal: {shown:?}");
+    let shown = &run.terminal;
+    assert_eq!(run.status.code(), Some(7), "terminal: {shown}");
+    assert_eq!(logins_left, 1);
+    assert!(
+        shown.contains(&format!(
+            "dbvalet: couldn't drop the temporary login `{login}`"
+        )),
+        "terminal: {shown:?}"
+    );
     assert!(!shown.contains('╭'), "terminal: {shown:?}");
+    assert!(!shown.contains('╰'), "terminal: {shown:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn on_a_terminal_a_failed_drop_gets_the_frame_and_its_error_but_no_receipt() {
+    let dir = project_with_reader("e2e-chrome-loud-fail");
+    superuser_sql("DROP DATABASE IF EXISTS e2e_chrome_owned_loud;");
+
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--allow-plaintext",
+            "--",
+            "sh",
+            "-c",
+            &child_owning_a_database("e2e_chrome_owned_loud"),
+        ],
+        &[("NO_COLOR", "1")],
+    );
+    let stdout = text(&run.stdout);
+    let login = printed(&stdout, "login");
+    let logins_left = superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login);
+    superuser_sql("DROP DATABASE e2e_chrome_owned_loud;");
+    superuser_sql(&format!("DROP ROLE \"{login}\";"));
+
+    let shown = &run.terminal;
+    assert_eq!(run.status.code(), Some(7), "terminal: {shown}");
+    assert_eq!(logins_left, 1);
+    assert!(
+        shown.starts_with("╭ dbvalet  e2e-chrome-loud-fail"),
+        "terminal: {shown:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "dbvalet: couldn't drop the temporary login `{login}`"
+        )),
+        "terminal: {shown:?}"
+    );
+    assert!(!shown.contains('╰'), "terminal: {shown:?}");
+}
+
+/// Like [`project_with_reader`], with `max_ttl_minutes` set for `alias`.
+fn project_with_reader_and_max_ttl(alias: &str, max_ttl_minutes: u32) -> PathBuf {
+    let dir = project_with_reader(alias);
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        format!(
+            "[databases.{alias}]\n\
+             max_ttl_minutes = {max_ttl_minutes}\n\
+             [databases.{alias}.roles]\n\
+             reader = {{ member_of = \"dbvalet_reader\", read_only = true }}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn on_a_terminal_a_run_that_reached_max_ttl_gets_its_notice_and_no_receipt() {
+    // At max_ttl the login's VALID UNTIL passes before its own teardown drops it, so no other
+    // test's sweep may run meanwhile.
+    let _alone = sweeping_alone();
+    // 20 lease minutes of 400 ms: max_ttl ends the child's query 8 s after the start.
+    let dir = project_with_reader_and_max_ttl("e2e-chrome-max-ttl", 20);
+
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--allow-plaintext",
+            "--",
+            "sh",
+            "-c",
+            "psql -AtX -c 'SELECT pg_sleep(60)'; exit 0",
+        ],
+        &[("NO_COLOR", "1"), ("DBVALET_TEST_MINUTE_MS", "400")],
+    );
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    assert!(
+        shown.starts_with("╭ dbvalet  e2e-chrome-max-ttl"),
+        "terminal: {shown:?}"
+    );
+    assert!(
+        shown.contains("dbvalet: `e2e-chrome-max-ttl` reached its max_ttl of 20 minutes"),
+        "terminal: {shown:?}"
+    );
     assert!(!shown.contains('╰'), "terminal: {shown:?}");
 }

@@ -462,20 +462,29 @@ impl Lease {
 
     /// Stops the proxy, ends the login's sessions and drops it, unless max_ttl or an earlier
     /// call already did. On failure the ledger entry stays for the next sweep.
-    pub async fn end(&self) -> Result<(), SourceError> {
+    pub async fn end(&self) -> Result<Released, SourceError> {
         // Waits for a max_ttl or earlier teardown in progress, and holds the lock through this one.
         let mut live = self.live.lock().await;
         self.keep_alive.abort();
         match live.take() {
-            Some(live) => live.end().await,
-            None => Ok(()),
+            Some(live) => live.end().await.map(|()| Released::Dropped),
+            None => Ok(Released::EndedEarlier),
         }
     }
 
     /// Consuming form of [`Lease::end`], called when the run finishes.
-    pub async fn release(self) -> Result<(), SourceError> {
+    pub async fn release(self) -> Result<Released, SourceError> {
         self.end().await
     }
+}
+
+/// What ending a lease did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    /// This call dropped the login.
+    Dropped,
+    /// max_ttl or an earlier call had already ended the lease, and reported how that went.
+    EndedEarlier,
 }
 
 impl Drop for Lease {

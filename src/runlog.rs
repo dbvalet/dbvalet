@@ -662,8 +662,10 @@ fn read_summary(path: &Path, fallback_run_id: &str) -> io::Result<RunSummary> {
     let mut pid = None;
     let mut proxy_port = None;
 
-    for line in reader.lines().take(MAX_HEADER_LINES) {
-        let line = line?;
+    for line in reader.split(b'\n').take(MAX_HEADER_LINES) {
+        // A header a crash cut short, even mid-character, still lists.
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        let line = line.strip_suffix('\r').unwrap_or(&line);
         if line.is_empty() {
             break;
         }
@@ -710,7 +712,7 @@ fn needs_terminal_escape(ch: char) -> bool {
 
 /// Replaces newlines and tabs with spaces and escapes control, Unicode line-separator, and
 /// bidirectional formatting characters so an entry stays on one safe terminal line.
-fn sanitize_single_line(text: &str) -> String {
+pub(crate) fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut prev_space = false;
@@ -1300,6 +1302,26 @@ mod tests {
             }]
         );
         assert_eq!(read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap(), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_header_cut_short_inside_a_character_still_lists_beside_a_complete_run() {
+        let dir = temp_runs_dir("torn-header");
+        let complete = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_100, &["psql"], true);
+        let _log = open_in(&dir, &complete, sample_secrets()).unwrap();
+        // The first byte of a two-byte character, as a crash mid-write can leave it.
+        fs::write(
+            dir.join("20261126T101600.000000000Z-bbbbbbbbbbbbbbbb.log"),
+            b"run_id: bbbbbbbbbbbbbbbb\ncommand: psql -c '\xc3",
+        )
+        .unwrap();
+
+        let summaries = list_in(&dir).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].run_id, "bbbbbbbbbbbbbbbb");
+        assert_eq!(summaries[0].command, "psql -c '\u{fffd}");
+        assert_eq!(summaries[1].run_id, "aaaaaaaaaaaaaaaa");
         let _ = fs::remove_dir_all(&dir);
     }
 

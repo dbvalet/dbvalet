@@ -66,7 +66,8 @@ enum Command {
     },
     /// Run a command with a temporary login behind a local proxy, dropped when it exits.
     Run {
-        /// The database from dbvalet.toml. Needed when the file lists more than one.
+        /// The database from dbvalet.toml. When the file lists more than one, dbvalet asks on a
+        /// terminal and needs this flag otherwise.
         #[arg(long)]
         db: Option<DatabaseAlias>,
         /// A role dbvalet.toml lists for the database.
@@ -311,7 +312,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 io::stdin().is_terminal(),
                 io::stderr().is_terminal(),
             ) {
-                Some(pick_database(&config)?)
+                Some(pick_database(&config, stderr_mode)?)
             } else {
                 db
             };
@@ -384,7 +385,11 @@ fn offers_database_picker(
 }
 
 /// Asks on the terminal which of dbvalet.toml's databases to use. Esc or Ctrl-C cancels.
-fn pick_database(config: &config::Config) -> Result<DatabaseAlias, CliError> {
+fn pick_database(config: &config::Config, mode: StyleMode) -> Result<DatabaseAlias, CliError> {
+    // cliclack colours through `console`, which reads the environment itself, so it gets
+    // dbvalet's own --color and NO_COLOR decision instead.
+    console::set_colors_enabled(mode.is_styled());
+    console::set_colors_enabled_stderr(mode.is_styled());
     let mut select = cliclack::select("Which database?");
     for alias in config.databases.keys() {
         select = select.item(alias.clone(), alias, "");
