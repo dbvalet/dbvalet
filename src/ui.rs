@@ -1160,7 +1160,7 @@ mod tests {
             started_at: started_at.to_owned(),
             database: "app".to_owned(),
             role: role.to_owned(),
-            role_cut_short: false,
+            role_unreadable: false,
             command: "psql -c 'select 1'".to_owned(),
             pid: Some(4242),
             proxy_port: Some(54321),
@@ -1260,10 +1260,7 @@ mod tests {
 
         assert!(!table.contains("pw-role-table-62"), "{table}");
         assert!(!json.contains("pw-role-table-62"), "{json}");
-        assert!(
-            json.contains("postgresql://admin:[REDACTED]@db/app"),
-            "{json}"
-        );
+        assert!(json.contains(r#""role": "[REDACTED]""#), "{json}");
     }
 
     #[test]

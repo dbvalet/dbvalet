@@ -160,8 +160,8 @@ pub struct RunSummary {
     /// As the log holds it, which a log written before roles were redacted may hold
     /// unredacted. Anything but the v0.1.0 list shows [`RunSummary::role_shown`] instead.
     pub role: String,
-    /// Whether a crash cut the log short inside its role line.
-    pub(crate) role_cut_short: bool,
+    /// Whether the role line was cut short by a crash, or isn't valid UTF-8.
+    pub(crate) role_unreadable: bool,
     pub command: String,
     /// Absent from logs written before dbvalet recorded it.
     pub pid: Option<u32>,
@@ -173,13 +173,13 @@ pub struct RunSummary {
 }
 
 impl RunSummary {
-    /// The role through [`role_label`], or blank when the line was cut short, since a URI cut
-    /// before its `@` no longer looks like one to the redactor.
+    /// The role as [`shown_role`] shows it, or blank when its line can't be read whole, since
+    /// a URI cut short or garbled no longer looks like one to the redactor.
     pub fn role_shown(&self) -> String {
-        if self.role_cut_short {
+        if self.role_unreadable {
             String::new()
         } else {
-            role_label(&self.role)
+            shown_role(&self.role)
         }
     }
 }
@@ -722,8 +722,20 @@ fn copy_newest_to_in(dir: &Path, writer: &mut impl Write) -> Result<bool, RunLog
     Ok(true)
 }
 
-/// The header's raw bytes, with its role line put through [`role_label`] where that changes
-/// it: a log written before roles were redacted may hold a pasted password there.
+/// How a role read back from a run log is shown, outside the v0.1.0 list: a role holding a
+/// URI is a pasted connection string, hidden whole because the redactor can miss a password
+/// in its query; any other through [`role_label`].
+fn shown_role(role: &str) -> String {
+    if role.contains("://") {
+        REDACTED_SECRET.to_owned()
+    } else {
+        role_label(role)
+    }
+}
+
+/// The header's raw bytes, with its role line shown as [`RunSummary::role_shown`] shows it,
+/// where that changes it: a log written before roles were redacted may hold a pasted
+/// password there.
 fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut header = Vec::new();
     let mut line = Vec::new();
@@ -733,18 +745,14 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
             break;
         }
         let end_of_header = line == b"\n" || line == b"\r\n";
-        if line.starts_with(b"role: ") && !line.ends_with(b"\n") {
-            // Cut short, a URI's password may come before the `@` the redactor needs.
-            line.truncate(b"role: ".len());
-        }
-        if let Some(role) = line
-            .strip_prefix(b"role: ")
-            .and_then(|role| role.strip_suffix(b"\n"))
-        {
-            let role = String::from_utf8_lossy(role);
-            let labelled = role_label(&role);
-            if labelled != role {
-                line = format!("role: {labelled}\n").into_bytes();
+        if let Some(value) = line.strip_prefix(b"role: ") {
+            let shown = match value.strip_suffix(b"\n").map(std::str::from_utf8) {
+                Some(Ok(role)) => shown_role(role.strip_suffix('\r').unwrap_or(role)),
+                // Cut short or garbled, it may no longer look like the URI it holds.
+                Some(Err(_)) | None => String::new(),
+            };
+            if shown.as_bytes() != value.strip_suffix(b"\n").unwrap_or(value) {
+                line = format!("role: {shown}\n").into_bytes();
             }
         }
         header.extend_from_slice(&line);
@@ -900,7 +908,7 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
     let mut started_at = String::new();
     let mut database = String::new();
     let mut role = String::new();
-    let mut role_cut_short = false;
+    let mut role_unreadable = false;
     let mut command = String::new();
     let mut pid = None;
     let mut proxy_port = None;
@@ -927,7 +935,7 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
                 "database" => database = sanitize_single_line(value),
                 "role" => {
                     role = sanitize_single_line(value);
-                    role_cut_short = !line.ends_with(b"\n");
+                    role_unreadable = !line.ends_with(b"\n") || std::str::from_utf8(&line).is_err();
                 }
                 "command" => command = sanitize_single_line(value),
                 "pid" => pid = value.parse().ok(),
@@ -949,7 +957,7 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
         started_at,
         database,
         role,
-        role_cut_short,
+        role_unreadable,
         command,
         pid,
         proxy_port,
@@ -1632,7 +1640,7 @@ mod tests {
                 started_at: "2026-12-02T15:08:37Z".to_owned(),
                 database: "baseline".to_owned(),
                 role: "reader".to_owned(),
-                role_cut_short: false,
+                role_unreadable: false,
                 command: "psql -AtX -c 'SELECT 1'".to_owned(),
                 pid: None,
                 proxy_port: None,
@@ -1662,7 +1670,7 @@ mod tests {
                 started_at: String::new(),
                 database: String::new(),
                 role: String::new(),
-                role_cut_short: false,
+                role_unreadable: false,
                 command: String::new(),
                 pid: None,
                 proxy_port: None,
@@ -2007,7 +2015,7 @@ mod tests {
             "run_id: aaaaaaaaaaaaaaaa\n\
              started_at: 2026-12-02T15:08:37Z\n\
              database: app\n\
-             role: postgresql://admin:[REDACTED]@db/app\n\
+             role: [REDACTED]\n\
              sql_log: enabled\n\
              command: psql\n\
              \n\
@@ -2063,7 +2071,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(shown).unwrap(),
-            "run_id: aaaaaaaaaaaaaaaa\nstarted_at: 2026-12-02T15:08:37Z\nrole: "
+            "run_id: aaaaaaaaaaaaaaaa\nstarted_at: 2026-12-02T15:08:37Z\nrole: \n"
         );
         assert_eq!(newest.summary.role_shown(), "");
         assert!(!format!("{newest:?}").contains("pw-torn-role-44"));
@@ -2077,7 +2085,7 @@ mod tests {
             started_at: String::new(),
             database: "app".to_owned(),
             role: "postgresql://admin:pw-debug-role-12@db/app".to_owned(),
-            role_cut_short: false,
+            role_unreadable: false,
             command: String::new(),
             pid: None,
             proxy_port: None,
@@ -2087,9 +2095,53 @@ mod tests {
         let debug = format!("{summary:?}");
 
         assert!(!debug.contains("pw-debug-role-12"), "{debug}");
-        assert!(
-            debug.contains("postgresql://admin:[REDACTED]@db/app"),
-            "{debug}"
+        assert!(debug.contains(r#"role: "[REDACTED]""#), "{debug}");
+    }
+
+    #[test]
+    fn a_v0_1_0_role_holding_a_uri_whose_query_hides_a_password_is_hidden_whole() {
+        let dir = temp_runs_dir("legacy-role-uri-query");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             role: postgresql://u@db/app?application_name=a,b&%70assword=pw-query-role-25\n\
+             sql_log: enabled\n\
+             \n",
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        copy_newest_to_in(&dir, &mut shown).unwrap();
+        let newest = read_newest_in(&dir).unwrap().unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\nrole: [REDACTED]\nsql_log: enabled\n\n"
         );
+        assert_eq!(newest.summary.role_shown(), "[REDACTED]");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v0_1_0_role_that_isnt_valid_utf8_is_shown_blank_by_last_and_json() {
+        let dir = temp_runs_dir("legacy-role-invalid-utf8");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            b"run_id: aaaaaaaaaaaaaaaa\nrole: postgresql://admin:pw-garbled-role-63\xffdb/app\n\n",
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        copy_newest_to_in(&dir, &mut shown).unwrap();
+        let newest = read_newest_in(&dir).unwrap().unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\nrole: \n\n"
+        );
+        assert_eq!(newest.summary.role_shown(), "");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
