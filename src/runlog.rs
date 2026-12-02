@@ -1173,6 +1173,22 @@ mod tests {
                 "SELECT dblink('postgresql://u@h/db?pass%77ord=abc''synthetic-tail-h4', 'SELECT 1')",
                 "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
             ),
+            (
+                "postgresql://u@h:5432?pass%77ord=abc@synthetic-tail",
+                "psql postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u@h:5432?password=abc@synthetic-tail",
+                "psql postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u:p@synthetic-tail?x@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+            (
+                "postgresql://u:pw?pass%77ord=x@synthetic-tail/db",
+                "psql postgresql://u:[REDACTED]",
+            ),
         ];
         for (arg, expected) in cases {
             let cmd = vec![OsString::from("psql"), OsString::from(arg)];

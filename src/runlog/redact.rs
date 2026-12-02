@@ -1,5 +1,7 @@
 //! Removes passwords from command lines, URIs and SQL text.
 
+use std::ops::Range;
+
 use percent_encoding::percent_decode_str;
 
 use super::REDACTED_SECRET;
@@ -42,15 +44,31 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
 /// Replaces `scheme://user:SECRET@` userinfo passwords and query parameters whose
 /// percent-decoded key ends in `password` (or has malformed `%` escapes) with `[REDACTED]`.
 pub(super) fn redact_uri_passwords(text: &str) -> String {
-    redact_uri_query_passwords(&redact_uri_userinfo_passwords(text))
+    // Both passes read the original text, so an authority such as `u@h:5432?password=a@b`
+    // is redacted under both of its readings: userinfo up to the last `@`, and query value.
+    let mut spans = uri_userinfo_password_spans(text);
+    spans.extend(uri_query_password_spans(text));
+    spans.sort_by_key(|span| span.start);
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in spans {
+        if span.start < copied {
+            copied = copied.max(span.end);
+            continue;
+        }
+        out.push_str(&text[copied..span.start]);
+        out.push_str(REDACTED_SECRET);
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
-fn redact_uri_userinfo_passwords(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn uri_userinfo_password_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
     let mut cursor = 0;
     while let Some(rel_sep) = text[cursor..].find("://") {
         let authority_start = cursor + rel_sep + 3;
-        out.push_str(&text[cursor..authority_start]);
         let rest = &text[authority_start..];
         // Stop before any following `://` as well as `/` or whitespace so a pathless URI
         // never swallows the scheme separator of a second URI in the same argument or string.
@@ -63,28 +81,23 @@ fn redact_uri_userinfo_passwords(text: &str) -> String {
         .min()
         .map_or(text.len(), |offset| authority_start + offset);
         let authority = &text[authority_start..authority_end];
-        cursor = authority_start;
-        if let Some(at) = authority.rfind('@') {
-            let userinfo = &authority[..at];
-            if let Some(colon) = userinfo.find(':') {
-                out.push_str(&userinfo[..colon + 1]);
-                out.push_str(REDACTED_SECRET);
-                cursor += at;
-            }
+        if let Some(at) = authority.rfind('@')
+            && let Some(colon) = authority[..at].find(':')
+        {
+            spans.push(authority_start + colon + 1..authority_start + at);
         }
+        cursor = authority_start;
     }
-    out.push_str(&text[cursor..]);
-    out
+    spans
 }
 
-/// Redacts the value of every `?key=` or `&key=` after the first `://` whose key is secret.
+/// Finds the value of every `?key=` or `&key=` after the first `://` whose key is secret.
 /// Like libpq, only `&` ends a value, so it runs to the next `&` or the end of `text`.
-fn redact_uri_query_passwords(text: &str) -> String {
+fn uri_query_password_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
     let Some(first_uri) = text.find("://") else {
-        return text.to_owned();
+        return spans;
     };
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
     let mut pos = first_uri;
     while let Some(rel_sep) = text[pos..].find(['?', '&']) {
         let key_start = pos + rel_sep + 1;
@@ -99,14 +112,11 @@ fn redact_uri_query_passwords(text: &str) -> String {
             let value_end = text[value_start..]
                 .find('&')
                 .map_or(text.len(), |offset| value_start + offset);
-            out.push_str(&text[copied..value_start]);
-            out.push_str(REDACTED_SECRET);
-            copied = value_end;
+            spans.push(value_start..value_end);
             pos = value_end;
         }
     }
-    out.push_str(&text[copied..]);
-    out
+    spans
 }
 
 fn uri_query_key_is_secret(key: &str) -> bool {
@@ -995,6 +1005,52 @@ mod tests {
         ];
         for (uri, expected) in cases {
             assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_uri_authority_hides_the_password_under_both_readings() {
+        let uris = [
+            (
+                "postgresql://u@h:5432?pass%77ord=abc@synthetic-tail",
+                "postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u@h:5432?password=abc@synthetic-tail",
+                "postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u:p@synthetic-tail?x@h/db",
+                "postgresql://u:[REDACTED]@h/db",
+            ),
+            (
+                "postgresql://u:pw?pass%77ord=x@synthetic-tail/db",
+                "postgresql://u:[REDACTED]",
+            ),
+        ];
+        for (uri, expected) in uris {
+            assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
+        }
+        let statements = [
+            (
+                "SELECT dblink('postgresql://u@h:5432?pass%77ord=abc@synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('postgresql://u@h:[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h:5432?password=abc@synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('postgresql://u@h:[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('postgresql://u:p@synthetic-tail?x@h/db', 'SELECT 1')",
+                "SELECT dblink('postgresql://u:[REDACTED]@h/db', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('postgresql://u:pw?pass%77ord=x@synthetic-tail/db', 'SELECT 1')",
+                "SELECT dblink('postgresql://u:[REDACTED]', 'SELECT 1')",
+            ),
+        ];
+        for (sql, expected) in statements {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
         }
     }
 
