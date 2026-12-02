@@ -41,12 +41,11 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
 
 /// Replaces `scheme://user:SECRET@` userinfo passwords and query parameters whose
 /// percent-decoded key ends in `password` (or has malformed `%` escapes) with `[REDACTED]`.
-/// A query value runs to the next `&` or the end of `text`, as libpq reads it.
 pub(super) fn redact_uri_passwords(text: &str) -> String {
-    redact_uris(text, 0)
+    redact_uri_query_passwords(&redact_uri_userinfo_passwords(text))
 }
 
-fn redact_uris(text: &str, depth: usize) -> String {
+fn redact_uri_userinfo_passwords(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel_sep) = text[cursor..].find("://") {
@@ -70,52 +69,44 @@ fn redact_uris(text: &str, depth: usize) -> String {
             if let Some(colon) = userinfo.find(':') {
                 out.push_str(&userinfo[..colon + 1]);
                 out.push_str(REDACTED_SECRET);
-            } else {
-                out.push_str(userinfo);
+                cursor += at;
             }
-            cursor += at;
-        }
-        // Host, port and path run to the query, whitespace or the next URI.
-        let rest = &text[cursor..];
-        let path_end = [
-            rest.find(|c: char| c.is_whitespace() || c == '?'),
-            rest.find("://"),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .map_or(text.len(), |offset| cursor + offset);
-        out.push_str(&text[cursor..path_end]);
-        cursor = path_end;
-        if let Some(query) = text[cursor..].strip_prefix('?') {
-            out.push('?');
-            redact_uri_query(query, depth, &mut out);
-            return out;
         }
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-/// Copies a URI query with secret values redacted. A non-secret value that holds another URI
-/// is redacted in turn.
-fn redact_uri_query(query: &str, depth: usize, out: &mut String) {
-    for (index, pair) in query.split('&').enumerate() {
-        if index > 0 {
-            out.push('&');
-        }
-        match pair.split_once('=') {
-            Some((key, _val)) if uri_query_key_is_secret(key) => {
-                out.push_str(key);
-                out.push('=');
-                out.push_str(REDACTED_SECRET);
-            }
-            _ if !pair.contains("://") => out.push_str(pair),
-            _ if depth < MAX_REDACT_DEPTH => out.push_str(&redact_uris(pair, depth + 1)),
-            // Fail closed past the recursion limit so nested URIs cannot hide secrets.
-            _ => out.push_str(REDACTED_SECRET),
+/// Redacts the value of every `?key=` or `&key=` after the first `://` whose key is secret.
+/// Like libpq, only `&` ends a value, so it runs to the next `&` or the end of `text`.
+fn redact_uri_query_passwords(text: &str) -> String {
+    let Some(first_uri) = text.find("://") else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut pos = first_uri;
+    while let Some(rel_sep) = text[pos..].find(['?', '&']) {
+        let key_start = pos + rel_sep + 1;
+        pos = key_start;
+        let rest = &text[key_start..];
+        let Some(key_len) = rest.find(|c: char| matches!(c, '=' | '&' | '?') || c.is_whitespace())
+        else {
+            break;
+        };
+        if rest[key_len..].starts_with('=') && uri_query_key_is_secret(&rest[..key_len]) {
+            let value_start = key_start + key_len + 1;
+            let value_end = text[value_start..]
+                .find('&')
+                .map_or(text.len(), |offset| value_start + offset);
+            out.push_str(&text[copied..value_start]);
+            out.push_str(REDACTED_SECRET);
+            copied = value_end;
+            pos = value_end;
         }
     }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn uri_query_key_is_secret(key: &str) -> bool {
@@ -973,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn a_uri_password_after_a_non_secret_value_with_a_space_or_a_uri_is_redacted() {
+    fn a_uri_password_after_a_non_secret_value_or_inside_a_later_uri_is_redacted() {
         let cases = [
             (
                 "postgresql://h/db?application_name=a b&pass%77ord=synthetic-tail",
@@ -986,6 +977,10 @@ mod tests {
             (
                 "postgresql://h/db?application_name=a,postgresql://u:synthetic-pw@h2/db&sslmode=require",
                 "postgresql://h/db?application_name=a,postgresql://u:[REDACTED]@h2/db&sslmode=require",
+            ),
+            (
+                "postgresql://h/db?a=1 postgresql://u:synthetic-pw&synthetic-tail@h2/db",
+                "postgresql://h/db?a=1 postgresql://u:[REDACTED]@h2/db",
             ),
         ];
         for (uri, expected) in cases {
