@@ -1189,6 +1189,14 @@ mod tests {
                 "postgresql://u:pw?pass%77ord=x@synthetic-tail/db",
                 "psql postgresql://u:[REDACTED]",
             ),
+            (
+                "postgresql://u@h/db?pass%77ord =abc,synthetic-tail&sslmode=require",
+                "psql 'postgresql://u@h/db?pass%77ord =[REDACTED]&sslmode=require'",
+            ),
+            (
+                "postgresql://u@h/db? pass%77ord=abc,synthetic-tail",
+                "psql 'postgresql://u@h/db? pass%77ord=[REDACTED]'",
+            ),
         ];
         for (arg, expected) in cases {
             let cmd = vec![OsString::from("psql"), OsString::from(arg)];

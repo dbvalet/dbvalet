@@ -103,11 +103,11 @@ fn uri_query_password_spans(text: &str) -> Vec<Range<usize>> {
         let key_start = pos + rel_sep + 1;
         pos = key_start;
         let rest = &text[key_start..];
-        let Some(key_len) = rest.find(|c: char| matches!(c, '=' | '&' | '?') || c.is_whitespace())
-        else {
+        let Some(key_len) = rest.find(['=', '&', '?']) else {
             break;
         };
-        if rest[key_len..].starts_with('=') && uri_query_key_is_secret(&rest[..key_len]) {
+        // libpq accepts spaces around a key, as in `?pass%77ord =secret`.
+        if rest[key_len..].starts_with('=') && uri_query_key_is_secret(rest[..key_len].trim()) {
             let value_start = key_start + key_len + 1;
             let value_end = text[value_start..]
                 .find('&')
@@ -345,11 +345,20 @@ fn unquoted_ident_is_secret_key(quoted: &str) -> bool {
 /// Redacts embedded credentials (conninfo `password=...`, URI userinfo/query passwords, or
 /// nested SQL `PASSWORD` clauses) inside a single-quoted string literal.
 fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
-    // The opening quote, with any `E`, `N` or `U&` before it.
-    let opening_len = quoted_string_prefix(slice.as_bytes(), 0).map_or(1, |(len, _)| len);
+    let (opening_len, is_escape_string) =
+        quoted_string_prefix(slice.as_bytes(), 0).unwrap_or((1, false));
     let Some(inner) = slice.get(opening_len..).and_then(|s| s.strip_suffix('\'')) else {
         return redact_embedded_credentials(slice);
     };
+    if is_escape_string {
+        // Re-quoting would double the `'` in a backslash escape such as `\'`, so the body
+        // keeps its escapes and only the credential passes run over it.
+        let redacted = redact_embedded_credentials(inner);
+        if redacted == inner {
+            return slice.to_owned();
+        }
+        return format!("{}{redacted}'", &slice[..opening_len]);
+    }
     let lower = inner.to_ascii_lowercase();
     let has_keyword = lower.contains("password") || lower.contains("connection");
     let has_uri = inner.contains("://");
@@ -1052,6 +1061,46 @@ mod tests {
         for (sql, expected) in statements {
             assert_eq!(redact_sql(sql), expected, "input: {sql}");
         }
+    }
+
+    #[test]
+    fn a_space_around_an_encoded_query_key_still_hides_the_password() {
+        let uris = [
+            (
+                "postgresql://u@h/db?pass%77ord =abc,synthetic-tail&sslmode=require",
+                "postgresql://u@h/db?pass%77ord =[REDACTED]&sslmode=require",
+            ),
+            (
+                "postgresql://u@h/db? pass%77ord=abc,synthetic-tail",
+                "postgresql://u@h/db? pass%77ord=[REDACTED]",
+            ),
+        ];
+        for (uri, expected) in uris {
+            assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
+        }
+        let statements = [
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord =abc,synthetic-tail&sslmode=require', 'SELECT 1')",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord =[REDACTED]&sslmode=require', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db? pass%77ord=abc,synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('postgresql://u@h/db? pass%77ord=[REDACTED]', 'SELECT 1')",
+            ),
+        ];
+        for (sql, expected) in statements {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_escape_outside_the_password_in_an_e_literal_is_kept() {
+        assert_eq!(
+            redact_sql(
+                "SELECT dblink(E'postgresql://u@h/db?pass%77ord=abc&application_name=O\\'Brien', 'SELECT 1')"
+            ),
+            "SELECT dblink(E'postgresql://u@h/db?pass%77ord=[REDACTED]&application_name=O\\'Brien', 'SELECT 1')"
+        );
     }
 
     #[test]
