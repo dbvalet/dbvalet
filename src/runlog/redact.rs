@@ -335,7 +335,9 @@ fn unquoted_ident_is_secret_key(quoted: &str) -> bool {
 /// Redacts embedded credentials (conninfo `password=...`, URI userinfo/query passwords, or
 /// nested SQL `PASSWORD` clauses) inside a single-quoted string literal.
 fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
-    let Some(inner) = slice.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+    // The opening quote, with any `E`, `N` or `U&` before it.
+    let opening_len = quoted_string_prefix(slice.as_bytes(), 0).map_or(1, |(len, _)| len);
+    let Some(inner) = slice.get(opening_len..).and_then(|s| s.strip_suffix('\'')) else {
         return redact_embedded_credentials(slice);
     };
     let lower = inner.to_ascii_lowercase();
@@ -354,7 +356,7 @@ fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     if redacted == unescaped {
         return slice.to_owned();
     }
-    format!("'{}'", redacted.replace('\'', "''"))
+    format!("{}{}'", &slice[..opening_len], redacted.replace('\'', "''"))
 }
 
 fn contains_secret_word(lower: &str) -> bool {
@@ -982,6 +984,14 @@ mod tests {
                 "postgresql://h/db?a=1 postgresql://u:synthetic-pw&synthetic-tail@h2/db",
                 "postgresql://h/db?a=1 postgresql://u:[REDACTED]@h2/db",
             ),
+            (
+                "postgresql://u@h?pass%77ord=abc@synthetic-tail",
+                "postgresql://u@h?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?application_name=https://example.com&pass%77ord=synthetic-tail",
+                "postgresql://u@h/db?application_name=https://example.com&pass%77ord=[REDACTED]",
+            ),
         ];
         for (uri, expected) in cases {
             assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
@@ -990,12 +1000,36 @@ mod tests {
 
     #[test]
     fn a_uri_password_with_a_space_in_a_dollar_quoted_string_is_redacted_whole() {
-        assert_eq!(
-            redact_sql(
-                "SELECT dblink($$postgresql://u@h/db?pass%77ord=ab synthetic-tail$$, 'SELECT 1')"
+        let cases = [
+            (
+                "SELECT dblink($$postgresql://u@h/db?pass%77ord=ab synthetic-tail$$, 'SELECT 1')",
+                "SELECT dblink($$postgresql://u@h/db?pass%77ord=[REDACTED]$$, 'SELECT 1')",
             ),
-            "SELECT dblink($$postgresql://u@h/db?pass%77ord=[REDACTED]$$, 'SELECT 1')"
-        );
+            (
+                "SELECT dblink($tag$postgresql://u@h/db?pass%77ord=ab\u{a0}synthetic-tail$tag$, 'SELECT 1')",
+                "SELECT dblink($tag$postgresql://u@h/db?pass%77ord=[REDACTED]$tag$, 'SELECT 1')",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_uri_password_in_a_prefixed_sql_literal_is_redacted_and_the_closing_quote_kept() {
+        let cases = [
+            (
+                "SELECT dblink(N'postgresql://u@h/db?pass%77ord=abc,synthetic-tail', 'SELECT 1'); SELECT 2",
+                "SELECT dblink(N'postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1'); SELECT 2",
+            ),
+            (
+                "SELECT dblink(E'postgresql://u@h/db?pass%77ord=abc,synthetic-tail', 'SELECT 1'); SELECT 2",
+                "SELECT dblink(E'postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1'); SELECT 2",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
     }
 
     #[test]

@@ -1076,35 +1076,107 @@ mod tests {
     #[test]
     fn a_uri_password_value_with_libpq_value_characters_is_redacted_whole_in_headers() {
         let secrets = sample_secrets();
-        let args = [
-            "postgresql://u@h/db?password=abc,synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?password=abc,synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?password=abc;synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?password=abc;synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?password=abc)synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?password=abc)synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?password=abc\"synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?password=abc\"synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?password=abc#synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?password=abc#synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?password=ab synthetic-tail-ws",
-            "postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h1",
-            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h2', 'SELECT 1')",
-            "postgresql://u@h/db?pass%77ord=ab synthetic-tail-ws",
+        let cases = [
+            (
+                "postgresql://u@h/db?password=abc,synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc,synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc;synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc;synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc)synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc)synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc\"synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc\"synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc#synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc#synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=ab synthetic-tail-ws",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=ab synthetic-tail-ws",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc''synthetic-tail-h3",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc''synthetic-tail-h4', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
         ];
-        for arg in args {
+        for (arg, expected) in cases {
             let cmd = vec![OsString::from("psql"), OsString::from(arg)];
-            let header = format_command(&cmd, &secrets);
-            assert!(!header.contains("synthetic-tail"), "{header}");
-            assert!(header.contains("[REDACTED]"), "{header}");
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {arg}");
         }
     }
 
