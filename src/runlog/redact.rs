@@ -41,13 +41,12 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
 
 /// Replaces `scheme://user:SECRET@` userinfo passwords and query parameters whose
 /// percent-decoded key ends in `password` (or has malformed `%` escapes) with `[REDACTED]`.
-/// A secret query value runs to the next `&` or the end of `text`, as libpq reads it.
+/// A query value runs to the next `&` or the end of `text`, as libpq reads it.
 pub(super) fn redact_uri_passwords(text: &str) -> String {
-    redact_uris(text, false)
+    redact_uris(text, 0)
 }
 
-/// `value_ends_at_whitespace` keeps the rest of a SQL statement after a URI in raw SQL text.
-fn redact_uris(text: &str, value_ends_at_whitespace: bool) -> String {
+fn redact_uris(text: &str, depth: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel_sep) = text[cursor..].find("://") {
@@ -88,55 +87,34 @@ fn redact_uris(text: &str, value_ends_at_whitespace: bool) -> String {
         .map_or(text.len(), |offset| cursor + offset);
         out.push_str(&text[cursor..path_end]);
         cursor = path_end;
-        if text[cursor..].starts_with('?') {
+        if let Some(query) = text[cursor..].strip_prefix('?') {
             out.push('?');
-            cursor = redact_uri_query(text, cursor + 1, value_ends_at_whitespace, &mut out);
+            redact_uri_query(query, depth, &mut out);
+            return out;
         }
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-/// Copies the query that starts at `pos` with secret values redacted and returns where it ends.
-/// A non-secret pair ends at `&`, whitespace or the next URI and is copied verbatim.
-fn redact_uri_query(
-    text: &str,
-    mut pos: usize,
-    value_ends_at_whitespace: bool,
-    out: &mut String,
-) -> usize {
-    loop {
-        let rest = &text[pos..];
-        let pair_len = [
-            rest.find(|c: char| c == '&' || c.is_whitespace()),
-            rest.find("://"),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(rest.len());
-        let pair = &rest[..pair_len];
+/// Copies a URI query with secret values redacted. A non-secret value that holds another URI
+/// is redacted in turn.
+fn redact_uri_query(query: &str, depth: usize, out: &mut String) {
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            out.push('&');
+        }
         match pair.split_once('=') {
-            Some((key, _)) if uri_query_key_is_secret(key) => {
+            Some((key, _val)) if uri_query_key_is_secret(key) => {
                 out.push_str(key);
                 out.push('=');
                 out.push_str(REDACTED_SECRET);
-                let value = &rest[key.len() + 1..];
-                let value_len = value
-                    .find(|c: char| c == '&' || (value_ends_at_whitespace && c.is_whitespace()))
-                    .unwrap_or(value.len());
-                pos += key.len() + 1 + value_len;
             }
-            _ => {
-                out.push_str(pair);
-                pos += pair_len;
-            }
+            _ if !pair.contains("://") => out.push_str(pair),
+            _ if depth < MAX_REDACT_DEPTH => out.push_str(&redact_uris(pair, depth + 1)),
+            // Fail closed past the recursion limit so nested URIs cannot hide secrets.
+            _ => out.push_str(REDACTED_SECRET),
         }
-        if !text[pos..].starts_with('&') {
-            return pos;
-        }
-        out.push('&');
-        pos += 1;
     }
 }
 
@@ -286,7 +264,7 @@ fn redact_sql_inner(sql: &str, depth: usize) -> String {
                     redact_statement_literals = true;
                 }
                 let body = redact_sql_inner(body, depth + 1);
-                let body = redact_embedded_credentials(&body, true);
+                let body = redact_embedded_credentials(&body);
                 out.push_str(delimiter);
                 out.push_str(&body);
                 if closed {
@@ -367,7 +345,7 @@ fn unquoted_ident_is_secret_key(quoted: &str) -> bool {
 /// nested SQL `PASSWORD` clauses) inside a single-quoted string literal.
 fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     let Some(inner) = slice.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
-        return redact_embedded_credentials(slice, false);
+        return redact_embedded_credentials(slice);
     };
     let lower = inner.to_ascii_lowercase();
     let has_keyword = lower.contains("password") || lower.contains("connection");
@@ -381,7 +359,7 @@ fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     } else {
         unescaped.clone()
     };
-    redacted = redact_embedded_credentials(&redacted, false);
+    redacted = redact_embedded_credentials(&redacted);
     if redacted == unescaped {
         return slice.to_owned();
     }
@@ -424,10 +402,9 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
 }
 
 /// Redacts URI userinfo/query passwords and libpq conninfo `password=` / `*password=` values.
-/// `is_raw_sql` ends a URI's secret query value at whitespace so the rest of the statement stays.
-fn redact_embedded_credentials(text: &str, is_raw_sql: bool) -> String {
+fn redact_embedded_credentials(text: &str) -> String {
     let with_uris = if text.contains("://") {
-        redact_uris(text, is_raw_sql)
+        redact_uri_passwords(text)
     } else {
         text.to_owned()
     };
@@ -993,6 +970,37 @@ mod tests {
         for (uri, expected) in cases {
             assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
         }
+    }
+
+    #[test]
+    fn a_uri_password_after_a_non_secret_value_with_a_space_or_a_uri_is_redacted() {
+        let cases = [
+            (
+                "postgresql://h/db?application_name=a b&pass%77ord=synthetic-tail",
+                "postgresql://h/db?application_name=a b&pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://h/db?application_name=x://y&pass%77ord=synthetic-tail",
+                "postgresql://h/db?application_name=x://y&pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://h/db?application_name=a,postgresql://u:synthetic-pw@h2/db&sslmode=require",
+                "postgresql://h/db?application_name=a,postgresql://u:[REDACTED]@h2/db&sslmode=require",
+            ),
+        ];
+        for (uri, expected) in cases {
+            assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
+        }
+    }
+
+    #[test]
+    fn a_uri_password_with_a_space_in_a_dollar_quoted_string_is_redacted_whole() {
+        assert_eq!(
+            redact_sql(
+                "SELECT dblink($$postgresql://u@h/db?pass%77ord=ab synthetic-tail$$, 'SELECT 1')"
+            ),
+            "SELECT dblink($$postgresql://u@h/db?pass%77ord=[REDACTED]$$, 'SELECT 1')"
+        );
     }
 
     #[test]
