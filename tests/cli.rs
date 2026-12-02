@@ -430,3 +430,139 @@ fn gc_with_color_always_renders_styled_summary() {
     assert!(stdout.contains("dbvalet gc"), "stdout: {stdout}");
     assert!(stdout.contains("clean"), "stdout: {stdout}");
 }
+
+#[test]
+fn doctor_and_gc_json_report_malformed_config_as_structured_json() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-malformed-json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("dbvalet.toml"), "not = [valid toml").unwrap();
+
+    let doctor = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["--color", "always", "doctor", "app", "--json"])
+        .output()
+        .unwrap();
+    let doctor_stdout = String::from_utf8(doctor.stdout).unwrap();
+    let doctor_stderr = String::from_utf8(doctor.stderr).unwrap();
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(doctor_stderr.is_empty(), "stderr: {doctor_stderr}");
+    assert!(!doctor_stdout.contains('\x1b'), "stdout: {doctor_stdout}");
+    let doctor_json: serde_json::Value = serde_json::from_str(&doctor_stdout).unwrap();
+    assert_eq!(doctor_json["passed"], false);
+    assert!(doctor_json["error"].as_str().is_some());
+
+    let gc = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["--color", "always", "gc", "--json"])
+        .output()
+        .unwrap();
+    let gc_stdout = String::from_utf8(gc.stdout).unwrap();
+    let gc_stderr = String::from_utf8(gc.stderr).unwrap();
+    assert_eq!(gc.status.code(), Some(1));
+    assert!(gc_stderr.is_empty(), "stderr: {gc_stderr}");
+    assert!(!gc_stdout.contains('\x1b'), "stdout: {gc_stdout}");
+    let gc_json: serde_json::Value = serde_json::from_str(&gc_stdout).unwrap();
+    assert_eq!(gc_json["ok"], false);
+    assert!(gc_json["error"].as_str().is_some());
+}
+
+#[test]
+fn piped_run_without_config_preserves_plain_anyhow_error_prefix() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-plain-run-err");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["run", "--", "true"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(stderr.starts_with("Error: "), "stderr: {stderr}");
+    assert!(!stderr.contains('\x1b'), "stderr: {stderr}");
+}
+
+fn run_in_pty(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: Option<&std::path::Path>,
+) -> (std::process::ExitStatus, String) {
+    use std::io::Read;
+
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let slave_stdout = pty.slave.try_clone().unwrap();
+    let slave_stderr = pty.slave.try_clone().unwrap();
+
+    let mut cmd = Command::new(DBVALET);
+    cmd.env(TEST_KEYCHAIN_VAR, "1")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm-256color")
+        .args(args)
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::from(slave_stdout))
+        .stderr(Stdio::from(slave_stderr));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    // Drop our handles to the slave side so reading the master sees EOF once the child exits.
+    drop(cmd);
+
+    let mut master = std::fs::File::from(pty.master);
+    let mut buf = Vec::new();
+    let _ = master.read_to_end(&mut buf);
+    let status = child.wait().unwrap();
+    (status, String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[test]
+fn pty_honors_color_never_no_color_dumb_term_and_does_not_erase_undrawn_spinner() {
+    let (help_status, help_out) = run_in_pty(&["--color=never", "--help"], &[], None);
+    assert!(help_status.success());
+    assert!(
+        !help_out.contains('\x1b'),
+        "--color=never --help emitted ANSI: {help_out:?}"
+    );
+
+    let (bad_status, bad_out) = run_in_pty(&["--color=never", "not-a-subcommand"], &[], None);
+    assert!(!bad_status.success());
+    assert!(
+        !bad_out.contains('\x1b'),
+        "--color=never invalid subcommand emitted ANSI: {bad_out:?}"
+    );
+
+    let (_, no_color_out) = run_in_pty(&["doctor", "cli-pty-nocolor"], &[("NO_COLOR", "1")], None);
+    assert!(
+        !no_color_out.contains('\x1b'),
+        "NO_COLOR=1 emitted ANSI: {no_color_out:?}"
+    );
+
+    let (_, dumb_out) = run_in_pty(&["doctor", "cli-pty-dumb"], &[("TERM", "dumb")], None);
+    assert!(
+        !dumb_out.contains('\x1b'),
+        "TERM=dumb emitted ANSI: {dumb_out:?}"
+    );
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-pty-gc-empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state");
+    let state_str = state.to_str().unwrap();
+    let (gc_status, gc_out) = run_in_pty(&["gc"], &[("XDG_STATE_HOME", state_str)], Some(&dir));
+    assert!(gc_status.success());
+    assert!(gc_out.contains("dbvalet gc"), "gc_out: {gc_out:?}");
+    assert!(
+        !gc_out.contains("\x1b[2K"),
+        "fast gc erased output without drawing a spinner: {gc_out:?}"
+    );
+}

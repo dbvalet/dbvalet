@@ -141,11 +141,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
         Command::Login { alias } => {
             let connection_string = read_connection_string(&alias, stderr_mode)?;
+            let started = Instant::now();
             keychain::store(&alias, connection_string)?;
+            let elapsed = started.elapsed();
             let mut stdout = io::stdout().lock();
             write_stdout(
                 &mut stdout,
-                ui::format_login_stored(&alias, stdout_mode).as_bytes(),
+                ui::format_login_stored(&alias, elapsed, stdout_mode).as_bytes(),
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -154,7 +156,14 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             allow_plaintext,
             json,
         } => {
-            let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
+            let started = Instant::now();
+            let cwd = match std::env::current_dir().map_err(CliError::CurrentDirectory) {
+                Ok(cwd) => cwd,
+                Err(err) if json => {
+                    return write_doctor_json_error(&alias, started.elapsed(), &err);
+                }
+                Err(err) => return Err(err),
+            };
             let roles = match config::find_and_load(&cwd) {
                 Ok(config) => config
                     .databases
@@ -162,16 +171,18 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     .map(|policy| policy.roles.clone())
                     .unwrap_or_default(),
                 Err(ConfigError::NotFound { .. }) => BTreeMap::new(),
+                Err(err) if json => {
+                    return write_doctor_json_error(&alias, started.elapsed(), &err);
+                }
                 Err(err) => return Err(err.into()),
             };
-            let started = Instant::now();
             let spinner = Spinner::start(format!("Checking `{alias}`…"), animate_stderr && !json);
             let checks = direct::doctor(&alias, allow_plaintext, &roles).await;
             spinner.finish().await;
             let elapsed = started.elapsed();
 
             let rendered = if json {
-                ui::format_doctor_json(&alias, &checks, elapsed)?
+                ui::format_doctor_json(&alias, &checks, elapsed, None)?
             } else {
                 ui::format_doctor(&alias, &checks, elapsed, stdout_mode)
             };
@@ -353,6 +364,24 @@ fn write_stdout(stdout: &mut impl Write, bytes: &[u8]) -> Result<(), CliError> {
     }
 }
 
+fn write_doctor_json_error(
+    alias: &DatabaseAlias,
+    elapsed: std::time::Duration,
+    err: &dyn fmt::Display,
+) -> Result<ExitCode, CliError> {
+    let rendered = ui::format_doctor_json(alias, &[], elapsed, Some(&err.to_string()))?;
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
+    Ok(ExitCode::FAILURE)
+}
+
+fn write_gc_json_error(err: &dyn fmt::Display) -> Result<ExitCode, CliError> {
+    let rendered = ui::format_gc_json(&[], false, Some(&err.to_string()))?;
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
+    Ok(ExitCode::FAILURE)
+}
+
 async fn run_gc(
     allow_plaintext: bool,
     json: bool,
@@ -360,24 +389,26 @@ async fn run_gc(
     stderr_mode: StyleMode,
     animate_stderr: bool,
 ) -> Result<ExitCode, CliError> {
-    let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
+    let cwd = match std::env::current_dir().map_err(CliError::CurrentDirectory) {
+        Ok(cwd) => cwd,
+        Err(err) if json => return write_gc_json_error(&err),
+        Err(err) => return Err(err),
+    };
     // Without the ledger no database can be swept safely, so none is tried.
     let mut aliases = match ledger::aliases() {
         Ok(aliases) => aliases,
         Err(err) => {
             if json {
-                let rendered = ui::format_gc_json(&[], false, Some(&err.to_string()))?;
-                let mut stdout = io::stdout().lock();
-                write_stdout(&mut stdout, rendered.as_bytes())?;
-            } else {
-                let _ = write!(io::stderr(), "{}", ui::format_error(&err, stderr_mode));
+                return write_gc_json_error(&err);
             }
+            let _ = write!(io::stderr(), "{}", ui::format_error(&err, stderr_mode));
             return Ok(ExitCode::FAILURE);
         }
     };
     match config::find_and_load(&cwd) {
         Ok(config) => aliases.extend(config.databases.into_keys()),
         Err(ConfigError::NotFound { .. }) => {}
+        Err(err) if json => return write_gc_json_error(&err),
         Err(err) => return Err(err.into()),
     }
 
@@ -414,8 +445,8 @@ async fn run_gc(
     } else {
         ui::format_gc_styled(&outcomes, !aliases.is_empty(), elapsed)
     };
-    // A closed stdout mustn't hide sweep results or crash after cleanup already ran.
-    let _ = io::stdout().write_all(rendered.as_bytes());
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
     Ok(if all_swept {
         ExitCode::SUCCESS
     } else {
@@ -600,5 +631,35 @@ mod tests {
             exit_code(WaitOutcome::SignalledBeforeSpawn(2)),
             ExitCode::from(130)
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_and_gc_json_never_expose_a_stored_credential() {
+        let alias: DatabaseAlias = "cli-json-secret-test".parse().unwrap();
+        let secret_pw = "pw-json-redact-88f1a";
+        let conn = format!("postgresql://test_admin:{secret_pw}@127.0.0.1:1/testdb");
+        keychain::store(&alias, SecretString::from(conn.clone())).unwrap();
+
+        let checks = direct::doctor(&alias, true, &BTreeMap::new()).await;
+        let doctor_json =
+            ui::format_doctor_json(&alias, &checks, std::time::Duration::from_millis(12), None)
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&doctor_json).unwrap();
+        assert_eq!(parsed["alias"], "cli-json-secret-test");
+        assert_eq!(parsed["checks"][0]["passed"], true);
+        assert!(
+            !doctor_json.contains(secret_pw),
+            "doctor json leaked password"
+        );
+        assert!(
+            !doctor_json.contains(&conn),
+            "doctor json leaked connection string"
+        );
+
+        let gc_outcome = gc_collect(&alias, true).await;
+        let gc_json = ui::format_gc_json(&[gc_outcome], false, None).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&gc_json).unwrap();
+        assert!(!gc_json.contains(secret_pw), "gc json leaked password");
+        assert!(!gc_json.contains(&conn), "gc json leaked connection string");
     }
 }

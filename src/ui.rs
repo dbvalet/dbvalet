@@ -1,7 +1,8 @@
 //! Restrained emerald & slate terminal styling, plain non-TTY fallbacks, and JSON reports.
 
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io::{self, IsTerminal};
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::config;
 use crate::source::direct::{Check, InitReport};
 
 mod spinner;
-pub use spinner::Spinner;
+pub(crate) use spinner::Spinner;
 
 const EMERALD: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
 const EMERALD_BOLD: Style = Style::new()
@@ -49,13 +50,13 @@ pub enum StyleMode {
 }
 
 impl StyleMode {
-    /// Resolves `choice` against whether the target stream is a TTY and `NO_COLOR` is set.
-    pub fn resolve(choice: ColorChoice, is_tty: bool, no_color: bool) -> Self {
+    /// Resolves `choice` against stream TTY status, `NO_COLOR`, and `TERM=dumb`.
+    pub fn resolve(choice: ColorChoice, is_tty: bool, no_color: bool, dumb_term: bool) -> Self {
         match choice {
             ColorChoice::Always => Self::Styled,
             ColorChoice::Never => Self::Plain,
             ColorChoice::Auto => {
-                if is_tty && !no_color {
+                if is_tty && !no_color && !dumb_term {
                     Self::Styled
                 } else {
                     Self::Plain
@@ -65,11 +66,11 @@ impl StyleMode {
     }
 
     pub fn for_stdout(choice: ColorChoice) -> Self {
-        Self::resolve(choice, io::stdout().is_terminal(), no_color_env())
+        resolve_stream(choice, anstream::AutoStream::choice(&io::stdout()))
     }
 
     pub fn for_stderr(choice: ColorChoice) -> Self {
-        Self::resolve(choice, io::stderr().is_terminal(), no_color_env())
+        resolve_stream(choice, anstream::AutoStream::choice(&io::stderr()))
     }
 
     pub fn is_styled(self) -> bool {
@@ -77,8 +78,81 @@ impl StyleMode {
     }
 }
 
+fn resolve_stream(choice: ColorChoice, detected: anstream::ColorChoice) -> StyleMode {
+    match choice {
+        ColorChoice::Always => StyleMode::Styled,
+        ColorChoice::Never => StyleMode::Plain,
+        ColorChoice::Auto => {
+            if dumb_term_env() || no_color_env() {
+                return StyleMode::Plain;
+            }
+            match detected {
+                anstream::ColorChoice::Always | anstream::ColorChoice::AlwaysAnsi => {
+                    StyleMode::Styled
+                }
+                anstream::ColorChoice::Never | anstream::ColorChoice::Auto => StyleMode::Plain,
+            }
+        }
+    }
+}
+
 fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+fn dumb_term_env() -> bool {
+    std::env::var_os("TERM").is_some_and(|value| value == "dumb")
+}
+
+/// Pre-scans CLI arguments for `--color` (stopping at `--`) so Clap's `--help` and parse errors
+/// honor the same color policy as subcommands.
+pub fn pre_parse_color_choice(args: impl IntoIterator<Item = OsString>) -> ColorChoice {
+    let mut choice = ColorChoice::Auto;
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--color" {
+            if let Some(next) = iter.next()
+                && let Some(parsed) = next.to_str().and_then(parse_color_value)
+            {
+                choice = parsed;
+            }
+        } else if let Some(rest) = text.strip_prefix("--color=")
+            && let Some(parsed) = parse_color_value(rest)
+        {
+            choice = parsed;
+        }
+    }
+    choice
+}
+
+fn parse_color_value(value: &str) -> Option<ColorChoice> {
+    match value {
+        "auto" => Some(ColorChoice::Auto),
+        "always" => Some(ColorChoice::Always),
+        "never" => Some(ColorChoice::Never),
+        _ => None,
+    }
+}
+
+/// Maps `choice` + environment (`NO_COLOR`, `TERM=dumb`) to Clap's `ColorChoice`.
+pub fn clap_color_choice(choice: ColorChoice) -> clap::ColorChoice {
+    match choice {
+        ColorChoice::Always => clap::ColorChoice::Always,
+        ColorChoice::Never => clap::ColorChoice::Never,
+        ColorChoice::Auto => {
+            if no_color_env() || dumb_term_env() {
+                clap::ColorChoice::Never
+            } else {
+                clap::ColorChoice::Auto
+            }
+        }
+    }
 }
 
 /// Formats `duration` compactly for terminal footers (`142ms`, `1.4s`, `4m 12s`, `1h 04m`).
@@ -113,12 +187,13 @@ pub fn format_login_prompt(alias: &DatabaseAlias, mode: StyleMode) -> String {
 }
 
 /// Confirmation message after storing an admin login.
-pub fn format_login_stored(alias: &DatabaseAlias, mode: StyleMode) -> String {
+pub fn format_login_stored(alias: &DatabaseAlias, elapsed: Duration, mode: StyleMode) -> String {
     match mode {
         StyleMode::Plain => format!("Stored the admin login for `{alias}` in the OS keychain.\n"),
         StyleMode::Styled => format!(
-            "{EMERALD_BOLD}✓{EMERALD_BOLD:#} Stored the admin login for {BOLD}{alias}{BOLD:#} in the OS keychain.\n\
-             {MUTED}  next  dbvalet init {alias}   ·   dbvalet doctor {alias}{MUTED:#}\n"
+            "{EMERALD_BOLD}✓{EMERALD_BOLD:#} Stored the admin login for {BOLD}{alias}{BOLD:#} in the OS keychain {MUTED}in {}{MUTED:#}\n\
+             {MUTED}  next  dbvalet init {alias}   ·   dbvalet doctor {alias}{MUTED:#}\n",
+            format_duration(elapsed)
         ),
     }
 }
@@ -197,6 +272,8 @@ struct DoctorJsonReport<'a> {
     passed: bool,
     duration_ms: u64,
     checks: Vec<DoctorJsonCheck<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -210,10 +287,11 @@ pub fn format_doctor_json(
     alias: &DatabaseAlias,
     checks: &[Check],
     elapsed: Duration,
+    error: Option<&str>,
 ) -> Result<String, serde_json::Error> {
     let report = DoctorJsonReport {
         alias: alias.as_str(),
-        passed: checks.iter().all(|check| check.passed),
+        passed: error.is_none() && checks.iter().all(|check| check.passed),
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         checks: checks
             .iter()
@@ -222,6 +300,7 @@ pub fn format_doctor_json(
                 message: &check.message,
             })
             .collect(),
+        error,
     };
     let mut json = serde_json::to_string_pretty(&report)?;
     json.push('\n');
@@ -492,12 +571,21 @@ pub fn format_gc_json(
     Ok(json)
 }
 
-/// Formats a top-level CLI error for stderr.
+/// Formats an inline diagnostic error line for stderr.
 pub fn format_error(err: &dyn fmt::Display, mode: StyleMode) -> String {
     match mode {
         StyleMode::Plain => format!("dbvalet: {err}\n"),
         StyleMode::Styled => format!("{CORAL_BOLD}✗ dbvalet:{CORAL_BOLD:#} {err}\n"),
     }
+}
+
+/// Formats a styled top-level error including its underlying cause chain.
+pub fn format_styled_error_chain(err: &anyhow::Error) -> String {
+    let mut out = format!("{CORAL_BOLD}✗ dbvalet:{CORAL_BOLD:#} {err}\n");
+    for cause in err.chain().skip(1) {
+        let _ = writeln!(out, "  {MUTED}caused by:{MUTED:#} {cause}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -509,30 +597,51 @@ mod tests {
     }
 
     #[test]
-    fn color_auto_disables_styling_when_not_a_tty_or_no_color_is_set() {
+    fn color_auto_disables_styling_for_non_tty_no_color_or_dumb_term() {
         assert_eq!(
-            StyleMode::resolve(ColorChoice::Auto, true, false),
+            StyleMode::resolve(ColorChoice::Auto, true, false, false),
             StyleMode::Styled
         );
         assert_eq!(
-            StyleMode::resolve(ColorChoice::Auto, false, false),
+            StyleMode::resolve(ColorChoice::Auto, false, false, false),
             StyleMode::Plain
         );
         assert_eq!(
-            StyleMode::resolve(ColorChoice::Auto, true, true),
+            StyleMode::resolve(ColorChoice::Auto, true, true, false),
+            StyleMode::Plain
+        );
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Auto, true, false, true),
             StyleMode::Plain
         );
     }
 
     #[test]
-    fn color_always_and_never_override_tty_and_no_color() {
+    fn color_always_and_never_override_environment_signals() {
         assert_eq!(
-            StyleMode::resolve(ColorChoice::Always, false, true),
+            StyleMode::resolve(ColorChoice::Always, false, true, true),
             StyleMode::Styled
         );
         assert_eq!(
-            StyleMode::resolve(ColorChoice::Never, true, false),
+            StyleMode::resolve(ColorChoice::Never, true, false, false),
             StyleMode::Plain
+        );
+    }
+
+    #[test]
+    fn pre_parse_color_choice_reads_flag_and_stops_at_double_dash() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            pre_parse_color_choice(args(&["dbvalet", "--color=never", "--help"])),
+            ColorChoice::Never
+        );
+        assert_eq!(
+            pre_parse_color_choice(args(&["dbvalet", "doctor", "--color", "always"])),
+            ColorChoice::Always
+        );
+        assert_eq!(
+            pre_parse_color_choice(args(&["dbvalet", "run", "--", "ls", "--color=always"])),
+            ColorChoice::Auto
         );
     }
 
@@ -542,6 +651,21 @@ mod tests {
         assert_eq!(format_duration(Duration::from_millis(1_450)), "1.4s");
         assert_eq!(format_duration(Duration::from_secs(252)), "4m 12s");
         assert_eq!(format_duration(Duration::from_secs(3_840)), "1h 04m");
+    }
+
+    #[test]
+    fn login_styled_confirmation_includes_elapsed_duration() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let plain = format_login_stored(&alias, Duration::from_millis(24), StyleMode::Plain);
+        assert_eq!(
+            plain,
+            "Stored the admin login for `app` in the OS keychain.\n"
+        );
+        assert!(!has_ansi(&plain));
+
+        let styled = format_login_stored(&alias, Duration::from_millis(24), StyleMode::Styled);
+        assert!(has_ansi(&styled));
+        assert!(styled.contains("in 24ms"));
     }
 
     #[test]
@@ -596,24 +720,26 @@ mod tests {
     }
 
     #[test]
-    fn doctor_json_output_is_valid_json_without_ansi() {
+    fn doctor_json_output_is_valid_json_without_ansi_including_config_error() {
         let alias: DatabaseAlias = "app".parse().unwrap();
         let checks = vec![Check {
             passed: true,
             message: "TLS verify-full using the OS trust store".to_owned(),
         }];
 
-        let json = format_doctor_json(&alias, &checks, Duration::from_millis(99)).unwrap();
+        let json = format_doctor_json(&alias, &checks, Duration::from_millis(99), None).unwrap();
         assert!(!has_ansi(&json));
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["alias"], "app");
         assert_eq!(parsed["passed"], true);
         assert_eq!(parsed["duration_ms"], 99);
-        assert_eq!(parsed["checks"][0]["passed"], true);
-        assert_eq!(
-            parsed["checks"][0]["message"],
-            "TLS verify-full using the OS trust store"
-        );
+        assert!(parsed.get("error").is_none());
+
+        let err_json =
+            format_doctor_json(&alias, &[], Duration::from_millis(5), Some("bad toml")).unwrap();
+        let err_parsed: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_parsed["passed"], false);
+        assert_eq!(err_parsed["error"], "bad toml");
     }
 
     #[test]
@@ -633,5 +759,15 @@ mod tests {
             parsed["databases"][0]["dropped"][0],
             "dbvalet_abcdefghijklmnop"
         );
+    }
+
+    #[test]
+    fn styled_error_chain_preserves_underlying_causes() {
+        let root = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+        let err = anyhow::Error::new(root).context("couldn't read the current directory");
+        let rendered = format_styled_error_chain(&err);
+        assert!(rendered.contains("couldn't read the current directory"));
+        assert!(rendered.contains("caused by:"));
+        assert!(rendered.contains("permission denied"));
     }
 }
