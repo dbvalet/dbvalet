@@ -1074,6 +1074,41 @@ mod tests {
     }
 
     #[test]
+    fn a_uri_password_value_with_libpq_value_characters_is_redacted_whole_in_headers() {
+        let secrets = sample_secrets();
+        let args = [
+            "postgresql://u@h/db?password=abc,synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?password=abc,synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?password=abc;synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?password=abc;synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?password=abc)synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?password=abc)synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?password=abc\"synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?password=abc\"synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?password=abc#synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?password=abc#synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?password=ab synthetic-tail-ws",
+            "postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h1",
+            "SELECT dblink('postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h2', 'SELECT 1')",
+            "postgresql://u@h/db?pass%77ord=ab synthetic-tail-ws",
+        ];
+        for arg in args {
+            let cmd = vec![OsString::from("psql"), OsString::from(arg)];
+            let header = format_command(&cmd, &secrets);
+            assert!(!header.contains("synthetic-tail"), "{header}");
+            assert!(header.contains("[REDACTED]"), "{header}");
+        }
+    }
+
+    #[test]
     fn unicode_line_separators_and_direction_overrides_are_escaped_in_logs_and_output() {
         let dir = temp_runs_dir("unicode-display");
         let header = sample_header(

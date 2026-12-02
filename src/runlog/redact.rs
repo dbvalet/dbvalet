@@ -1,5 +1,7 @@
 //! Removes passwords from command lines, URIs and SQL text.
 
+use percent_encoding::percent_decode_str;
+
 use super::REDACTED_SECRET;
 
 const MAX_REDACT_DEPTH: usize = 4;
@@ -16,14 +18,13 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
         .filter_map(|kw| lower.find(kw).map(|pos| (pos, kw.len())))
         .min_by_key(|&(pos, _)| pos);
     let Some((pos, kw_len)) = earliest else {
-        if !arg.contains("://")
-            && arg.contains('%')
-            && percent_decode_bytes(arg).is_some_and(|decoded| {
-                let decoded_lower = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
-                decoded_lower.contains("password") || decoded_lower.contains("connection")
-            })
-        {
-            return (REDACTED_SECRET.to_owned(), false);
+        if !arg.contains("://") && arg.contains('%') {
+            let decoded = percent_decode_str(arg)
+                .decode_utf8_lossy()
+                .to_ascii_lowercase();
+            if decoded.contains("password") || decoded.contains("connection") {
+                return (REDACTED_SECRET.to_owned(), false);
+            }
         }
         return (arg.to_owned(), false);
     };
@@ -40,7 +41,13 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
 
 /// Replaces `scheme://user:SECRET@` userinfo passwords and query parameters whose
 /// percent-decoded key ends in `password` (or has malformed `%` escapes) with `[REDACTED]`.
+/// A secret query value runs to the next `&` or the end of `text`, as libpq reads it.
 pub(super) fn redact_uri_passwords(text: &str) -> String {
+    redact_uris(text, false)
+}
+
+/// `value_ends_at_whitespace` keeps the rest of a SQL statement after a URI in raw SQL text.
+fn redact_uris(text: &str, value_ends_at_whitespace: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel_sep) = text[cursor..].find("://") {
@@ -58,6 +65,7 @@ pub(super) fn redact_uri_passwords(text: &str) -> String {
         .min()
         .map_or(text.len(), |offset| authority_start + offset);
         let authority = &text[authority_start..authority_end];
+        cursor = authority_start;
         if let Some(at) = authority.rfind('@') {
             let userinfo = &authority[..at];
             if let Some(colon) = userinfo.find(':') {
@@ -66,98 +74,83 @@ pub(super) fn redact_uri_passwords(text: &str) -> String {
             } else {
                 out.push_str(userinfo);
             }
-            redact_host_and_query(&authority[at..], &mut out);
-        } else {
-            redact_host_and_query(authority, &mut out);
+            cursor += at;
         }
-        cursor = authority_end;
-        if text[cursor..].starts_with('/') {
-            let tail_rest = &text[cursor..];
-            let tail_end = [
-                tail_rest.find(|c: char| {
-                    c.is_whitespace() || matches!(c, '\x0b' | '\'' | '"' | ')' | ',' | ';')
-                }),
-                tail_rest.find("://"),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(text.len(), |offset| cursor + offset);
-            redact_host_and_query(&text[cursor..tail_end], &mut out);
-            cursor = tail_end;
+        // Host, port and path run to the query, whitespace or the next URI.
+        let rest = &text[cursor..];
+        let path_end = [
+            rest.find(|c: char| c.is_whitespace() || c == '?'),
+            rest.find("://"),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(text.len(), |offset| cursor + offset);
+        out.push_str(&text[cursor..path_end]);
+        cursor = path_end;
+        if text[cursor..].starts_with('?') {
+            out.push('?');
+            cursor = redact_uri_query(text, cursor + 1, value_ends_at_whitespace, &mut out);
         }
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-fn redact_host_and_query(segment: &str, out: &mut String) {
-    let Some((before_q, after_q)) = segment.split_once('?') else {
-        out.push_str(segment);
-        return;
-    };
-    out.push_str(before_q);
-    out.push('?');
-    let query_end = after_q
-        .find(['\'', '"', ')', ',', ';'])
-        .unwrap_or(after_q.len());
-    redact_uri_query(&after_q[..query_end], out);
-    out.push_str(&after_q[query_end..]);
-}
-
-fn redact_uri_query(query: &str, out: &mut String) {
-    for (index, pair) in query.split('&').enumerate() {
-        if index > 0 {
-            out.push('&');
+/// Copies the query that starts at `pos` with secret values redacted and returns where it ends.
+/// A non-secret pair ends at `&`, whitespace or the next URI and is copied verbatim.
+fn redact_uri_query(
+    text: &str,
+    mut pos: usize,
+    value_ends_at_whitespace: bool,
+    out: &mut String,
+) -> usize {
+    loop {
+        let rest = &text[pos..];
+        let pair_len = [
+            rest.find(|c: char| c == '&' || c.is_whitespace()),
+            rest.find("://"),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+        let pair = &rest[..pair_len];
+        match pair.split_once('=') {
+            Some((key, _)) if uri_query_key_is_secret(key) => {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(REDACTED_SECRET);
+                let value = &rest[key.len() + 1..];
+                let value_len = value
+                    .find(|c: char| c == '&' || (value_ends_at_whitespace && c.is_whitespace()))
+                    .unwrap_or(value.len());
+                pos += key.len() + 1 + value_len;
+            }
+            _ => {
+                out.push_str(pair);
+                pos += pair_len;
+            }
         }
-        if let Some((key, _val)) = pair.split_once('=')
-            && uri_query_key_is_secret(key)
-        {
-            out.push_str(key);
-            out.push('=');
-            out.push_str(REDACTED_SECRET);
-        } else {
-            out.push_str(pair);
+        if !text[pos..].starts_with('&') {
+            return pos;
         }
+        out.push('&');
+        pos += 1;
     }
 }
 
 fn uri_query_key_is_secret(key: &str) -> bool {
-    match percent_decode_bytes(key) {
-        Some(decoded) => {
-            let lower: Vec<u8> = decoded.iter().map(u8::to_ascii_lowercase).collect();
-            lower.ends_with(b"password") || lower == b"connection"
-        }
-        // Malformed percent-encoding in a query key fails closed.
-        None => true,
-    }
-}
-
-fn percent_decode_bytes(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    // Malformed percent-encoding in a query key fails closed.
+    let malformed = key.split('%').skip(1).any(|escape| {
+        !escape
+            .get(..2)
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    let lower: Vec<u8> = percent_decode_str(key)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    malformed || lower.ends_with(b"password") || lower == b"connection"
 }
 
 /// Best-effort lexical redaction of password and connection-string literals in PostgreSQL SQL.
@@ -293,7 +286,7 @@ fn redact_sql_inner(sql: &str, depth: usize) -> String {
                     redact_statement_literals = true;
                 }
                 let body = redact_sql_inner(body, depth + 1);
-                let body = redact_embedded_credentials(&body);
+                let body = redact_embedded_credentials(&body, true);
                 out.push_str(delimiter);
                 out.push_str(&body);
                 if closed {
@@ -374,7 +367,7 @@ fn unquoted_ident_is_secret_key(quoted: &str) -> bool {
 /// nested SQL `PASSWORD` clauses) inside a single-quoted string literal.
 fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     let Some(inner) = slice.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
-        return redact_embedded_credentials(slice);
+        return redact_embedded_credentials(slice, false);
     };
     let lower = inner.to_ascii_lowercase();
     let has_keyword = lower.contains("password") || lower.contains("connection");
@@ -388,7 +381,7 @@ fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
     } else {
         unescaped.clone()
     };
-    redacted = redact_embedded_credentials(&redacted);
+    redacted = redact_embedded_credentials(&redacted, false);
     if redacted == unescaped {
         return slice.to_owned();
     }
@@ -431,9 +424,10 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
 }
 
 /// Redacts URI userinfo/query passwords and libpq conninfo `password=` / `*password=` values.
-fn redact_embedded_credentials(text: &str) -> String {
+/// `is_raw_sql` ends a URI's secret query value at whitespace so the rest of the statement stays.
+fn redact_embedded_credentials(text: &str, is_raw_sql: bool) -> String {
     let with_uris = if text.contains("://") {
-        redact_uri_passwords(text)
+        redact_uris(text, is_raw_sql)
     } else {
         text.to_owned()
     };
@@ -918,6 +912,152 @@ mod tests {
             redact_sql("SELECT 'postgresql://u1:pw1@h1,postgresql://u2:pw2@h2/db'"),
             "SELECT 'postgresql://u1:[REDACTED]@h1,postgresql://u2:[REDACTED]@h2/db'"
         );
+    }
+
+    #[test]
+    fn a_uri_password_value_is_redacted_through_characters_libpq_keeps_in_it() {
+        let cases = [
+            (
+                "postgresql://u@h/db?password=abc,synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc;synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc)synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc\"synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc'synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc#synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?password=abc synthetic-tail",
+                "postgresql://u@h/db?password=[REDACTED]",
+            ),
+            (
+                "postgresql://h?password=abc/synthetic-tail",
+                "postgresql://h?password=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc,synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc;synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc)synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc\"synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc'synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc#synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc synthetic-tail",
+                "postgresql://u@h/db?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://h?pass%77ord=abc/synthetic-tail",
+                "postgresql://h?pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://h/db?application_name=x,y&pass%77ord=abc,def",
+                "postgresql://h/db?application_name=x,y&pass%77ord=[REDACTED]",
+            ),
+            (
+                "postgresql://h/db?application_name=x,y&sslmode=require",
+                "postgresql://h/db?application_name=x,y&sslmode=require",
+            ),
+        ];
+        for (uri, expected) in cases {
+            assert_eq!(redact_uri_passwords(uri), expected, "input: {uri}");
+        }
+    }
+
+    #[test]
+    fn a_uri_password_inside_a_sql_literal_is_redacted_whole_and_the_statement_kept() {
+        let cases = [
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc,synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc;synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc)synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc\"synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc''synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc#synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?password=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc;synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc)synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc\"synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc''synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc#synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc synthetic-tail', 'SELECT 1') AS x; SELECT 2",
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]', 'SELECT 1') AS x; SELECT 2",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
     }
 
     #[test]
