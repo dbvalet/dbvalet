@@ -467,7 +467,10 @@ impl Lease {
         let mut live = self.live.lock().await;
         self.keep_alive.abort();
         match live.take() {
-            Some(live) => live.end().await.map(|()| Released::Dropped),
+            Some(live) => Ok(match live.end().await? {
+                true => Released::Dropped,
+                false => Released::AlreadyGone,
+            }),
             None => Ok(Released::EndedEarlier),
         }
     }
@@ -485,6 +488,8 @@ pub enum Released {
     Dropped,
     /// max_ttl or an earlier call had already ended the lease, and reported how that went.
     EndedEarlier,
+    /// Someone else, such as another machine's sweep or an admin, had already dropped the login.
+    AlreadyGone,
 }
 
 impl Drop for Lease {
@@ -496,12 +501,13 @@ impl Drop for Lease {
 }
 
 impl LiveLease {
-    async fn end(self) -> Result<(), SourceError> {
+    /// Returns whether the login still existed for this teardown to drop.
+    async fn end(self) -> Result<bool, SourceError> {
         if let Some(proxy) = self.proxy {
             proxy.stop().await;
         }
         self.active_push.close_and_cancel().await;
-        direct::drop_login(
+        let existed = direct::drop_login(
             &self.alias,
             &self.admin,
             &self.user,
@@ -511,7 +517,7 @@ impl LiveLease {
         )
         .await?;
         self.ledger_entry.remove()?;
-        Ok(())
+        Ok(existed)
     }
 }
 

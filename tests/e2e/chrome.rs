@@ -406,6 +406,37 @@ fn on_a_terminal_a_failed_drop_gets_the_frame_and_its_error_but_no_receipt() {
     assert!(!shown.contains('╰'), "terminal: {shown:?}");
 }
 
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn on_a_terminal_a_login_someone_else_dropped_gets_no_receipt() {
+    let dir = project_with_reader("e2e-chrome-dropped-elsewhere");
+
+    // Over its own superuser connection the child drops the run's login, as another machine's
+    // sweep or an admin could.
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--allow-plaintext",
+            "--",
+            "sh",
+            "-c",
+            &format!("psql '{SUPERUSER_URL}' -qAtX -c \"DROP ROLE \\\"$PGUSER\\\"\""),
+        ],
+        &[("NO_COLOR", "1")],
+    );
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    assert!(
+        shown.starts_with("╭ dbvalet  e2e-chrome-dropped-elsewhere"),
+        "terminal: {shown:?}"
+    );
+    assert!(!shown.contains("dbvalet: "), "terminal: {shown:?}");
+    assert!(!shown.contains('╰'), "terminal: {shown:?}");
+}
+
 /// Like [`project_with_reader`], with `max_ttl_minutes` set for `alias`.
 fn project_with_reader_and_max_ttl(alias: &str, max_ttl_minutes: u32) -> PathBuf {
     let dir = project_with_reader(alias);
