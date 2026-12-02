@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::DatabaseAlias;
 use crate::config;
-use crate::runlog::{self, RunSummary, role_label};
+use crate::runlog::{self, RunSummary};
 use crate::source::direct::{Check, InitReport};
 use crate::status::{EntryState, StatusEntry};
 
@@ -35,6 +35,8 @@ const MILLIS_PER_SECOND: u128 = 1_000;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_DAY: u64 = 86_400;
+/// The most a free-text column other than the command takes, so the command keeps its room.
+const NAME_COLUMN_WIDTH: usize = 12;
 /// The least a table's last column keeps when the terminal is too narrow for every column.
 const MIN_LAST_COLUMN_WIDTH: usize = 12;
 const COLUMN_GAP: &str = "  ";
@@ -691,8 +693,8 @@ pub fn format_run_table(
             vec![
                 Cell::new(format_age(&run.started_at, now), MUTED),
                 Cell::new(run.run_id.clone(), BOLD),
-                Cell::new(run.database.clone(), Style::new()),
-                Cell::new(role_label(&run.role), BOLD),
+                Cell::new(cut_to_name_width(&run.database), Style::new()),
+                Cell::new(cut_to_name_width(&run.role_shown()), BOLD),
                 Cell::new(
                     run.queries
                         .map(|count| count.to_string())
@@ -709,6 +711,10 @@ pub fn format_run_table(
         Some(columns),
         mode,
     )
+}
+
+fn cut_to_name_width(text: &str) -> String {
+    console::truncate_str(text, NAME_COLUMN_WIDTH, "…").into_owned()
 }
 
 /// Formats `dbvalet status`: one row per ledger entry, and a hint when any wait for `gc`.
@@ -735,7 +741,7 @@ pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) 
                 Cell::new(entry.database.clone(), Style::new()),
                 Cell::new(entry.login.clone(), BOLD),
                 Cell::new(
-                    run.map(|run| role_label(&run.role)).unwrap_or_default(),
+                    run.map(RunSummary::role_shown).unwrap_or_default(),
                     role_style,
                 ),
                 Cell::new(
@@ -1154,6 +1160,7 @@ mod tests {
             started_at: started_at.to_owned(),
             database: "app".to_owned(),
             role: role.to_owned(),
+            role_cut_short: false,
             command: "psql -c 'select 1'".to_owned(),
             pid: Some(4242),
             proxy_port: Some(54321),
@@ -1221,6 +1228,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_database_alias_and_role_are_cut_so_the_row_fits_an_80_column_terminal() {
+        let mut long = run(
+            "aaaaaaaaaaaaaaaa",
+            "2026-11-26T10:15:18Z",
+            "a_role_name_that_goes_on",
+            Some(1),
+        );
+        long.database = "analytics-warehouse-eu-west-replica-number-two".to_owned();
+
+        let table = format_run_table(&[long], now(), 80, StyleMode::Plain);
+
+        assert_eq!(
+            table,
+            "AGE      RUN ID            DB            ROLE          QUERIES  COMMAND\n\
+             12s ago  aaaaaaaaaaaaaaaa  analytics-w…  a_role_name…  1        psql -c 'select…\n"
+        );
+    }
+
+    #[test]
     fn a_role_name_holding_a_pasted_password_is_redacted_in_the_table_and_the_json() {
         let pasted = run(
             "aaaaaaaaaaaaaaaa",
@@ -1235,8 +1261,8 @@ mod tests {
         assert!(!table.contains("pw-role-table-62"), "{table}");
         assert!(!json.contains("pw-role-table-62"), "{json}");
         assert!(
-            table.contains("postgresql://admin:[REDACTED]@db/app"),
-            "{table}"
+            json.contains("postgresql://admin:[REDACTED]@db/app"),
+            "{json}"
         );
     }
 

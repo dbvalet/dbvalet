@@ -914,7 +914,7 @@ fn completions_for_bash_zsh_and_fish_name_every_subcommand() {
 }
 
 #[test]
-fn completions_for_an_unsupported_shell_are_a_usage_error() {
+fn completions_for_an_unsupported_shell_are_a_usage_error_that_names_the_shells() {
     let output = Command::new(DBVALET)
         .env(TEST_KEYCHAIN_VAR, "1")
         .args(["completions", "tcsh"])
@@ -923,6 +923,27 @@ fn completions_for_an_unsupported_shell_are_a_usage_error() {
 
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("the shell must be one of bash, zsh or fish"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn completions_with_something_pasted_in_place_of_the_shell_fail_without_repeating_it() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .args([
+            "completions",
+            "postgresql://admin:pw-pasted-shell-36@db/app",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("pw-pasted-shell-36"), "{stderr}");
 }
 
 /// Two runs: a log v0.1.0 wrote, and a newer one with the pid and proxy port.

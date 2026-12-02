@@ -111,7 +111,10 @@ enum Command {
         json: bool,
     },
     /// Print a shell completion script to stdout.
-    Completions { shell: CompletionShell },
+    Completions {
+        #[arg(value_parser = CompletionShellParser)]
+        shell: CompletionShell,
+    },
     /// Drop the temporary logins that killed runs left behind.
     ///
     /// Sweeps every database in this machine's ledger and in dbvalet.toml.
@@ -130,6 +133,43 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+}
+
+/// Parses the shell like clap's own enum parser, but leaves the rejected value out of its
+/// error, since it may be anything pasted in its place.
+#[derive(Debug, Clone)]
+struct CompletionShellParser;
+
+impl clap::builder::TypedValueParser for CompletionShellParser {
+    type Value = CompletionShell;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<CompletionShell, clap::Error> {
+        value
+            .to_str()
+            .and_then(|value| CompletionShell::from_str(value, false).ok())
+            .ok_or_else(|| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    "the shell must be one of bash, zsh or fish\n",
+                )
+                .with_cmd(command)
+            })
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            CompletionShell::value_variants()
+                .iter()
+                .filter_map(ValueEnum::to_possible_value),
+        ))
+    }
 }
 
 impl From<CompletionShell> for clap_complete::Shell {

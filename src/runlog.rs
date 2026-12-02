@@ -152,28 +152,78 @@ impl RunSecrets {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RunSummary {
     pub run_id: String,
     pub started_at: String,
     pub database: String,
-    #[serde(serialize_with = "serialize_role_label")]
+    /// As the log holds it, which a log written before roles were redacted may hold
+    /// unredacted. Anything but the v0.1.0 list shows [`RunSummary::role_shown`] instead.
     pub role: String,
+    /// Whether a crash cut the log short inside its role line.
+    pub(crate) role_cut_short: bool,
     pub command: String,
     /// Absent from logs written before dbvalet recorded it.
     pub pid: Option<u32>,
     /// Absent from logs written before dbvalet recorded it.
     pub proxy_port: Option<u16>,
-    /// How many statements the log holds. `None` when the run kept no SQL log, or its
-    /// header was cut short.
+    /// How many statements the log holds. `None` when it wasn't counted, the run kept no
+    /// SQL log, or its header was cut short.
     pub queries: Option<u64>,
 }
 
-fn serialize_role_label<S: serde::Serializer>(
-    role: &str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&role_label(role))
+impl RunSummary {
+    /// The role through [`role_label`], or blank when the line was cut short, since a URI cut
+    /// before its `@` no longer looks like one to the redactor.
+    pub fn role_shown(&self) -> String {
+        if self.role_cut_short {
+            String::new()
+        } else {
+            role_label(&self.role)
+        }
+    }
+}
+
+impl fmt::Debug for RunSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunSummary")
+            .field("run_id", &self.run_id)
+            .field("started_at", &self.started_at)
+            .field("database", &self.database)
+            .field("role", &self.role_shown())
+            .field("command", &self.command)
+            .field("pid", &self.pid)
+            .field("proxy_port", &self.proxy_port)
+            .field("queries", &self.queries)
+            .finish()
+    }
+}
+
+impl serde::Serialize for RunSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Shown<'a> {
+            run_id: &'a str,
+            started_at: &'a str,
+            database: &'a str,
+            role: String,
+            command: &'a str,
+            pid: Option<u32>,
+            proxy_port: Option<u16>,
+            queries: Option<u64>,
+        }
+        Shown {
+            run_id: &self.run_id,
+            started_at: &self.started_at,
+            database: &self.database,
+            role: self.role_shown(),
+            command: &self.command,
+            pid: self.pid,
+            proxy_port: self.proxy_port,
+            queries: self.queries,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// One run's header and the statements its log holds, already redacted when written.
@@ -285,7 +335,7 @@ pub fn list_counted() -> Result<Vec<RunSummary>, RunLogError> {
     list_in(&default_runs_dir()?, true)
 }
 
-/// The summary of the run `run_id`, or `None` when it has no log.
+/// The summary of the run `run_id` from its header alone, or `None` when it has no log.
 pub fn find(run_id: &str) -> Result<Option<RunSummary>, RunLogError> {
     find_in(&default_runs_dir()?, run_id)
 }
@@ -569,7 +619,7 @@ fn find_in(dir: &Path, run_id: &str) -> Result<Option<RunSummary>, RunLogError> 
     let Some(path) = run_file(dir, run_id)? else {
         return Ok(None);
     };
-    match File::open(&path).and_then(|file| read_run(file, run_id, Body::Count)) {
+    match File::open(&path).and_then(|file| read_run(file, run_id, Body::Skip)) {
         Ok(summary) => Ok(Some(summary)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(RunLogError::ReadFile { path, source }),
@@ -683,6 +733,10 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
             break;
         }
         let end_of_header = line == b"\n" || line == b"\r\n";
+        if line.starts_with(b"role: ") && !line.ends_with(b"\n") {
+            // Cut short, a URI's password may come before the `@` the redactor needs.
+            line.truncate(b"role: ".len());
+        }
         if let Some(role) = line
             .strip_prefix(b"role: ")
             .and_then(|role| role.strip_suffix(b"\n"))
@@ -846,6 +900,7 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
     let mut started_at = String::new();
     let mut database = String::new();
     let mut role = String::new();
+    let mut role_cut_short = false;
     let mut command = String::new();
     let mut pid = None;
     let mut proxy_port = None;
@@ -870,7 +925,10 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
                 "run_id" => run_id = sanitize_single_line(value),
                 "started_at" => started_at = sanitize_single_line(value),
                 "database" => database = sanitize_single_line(value),
-                "role" => role = sanitize_single_line(value),
+                "role" => {
+                    role = sanitize_single_line(value);
+                    role_cut_short = !line.ends_with(b"\n");
+                }
                 "command" => command = sanitize_single_line(value),
                 "pid" => pid = value.parse().ok(),
                 "proxy_port" => proxy_port = value.parse().ok(),
@@ -891,6 +949,7 @@ fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<Run
         started_at,
         database,
         role,
+        role_cut_short,
         command,
         pid,
         proxy_port,
@@ -934,6 +993,10 @@ fn parse_statement(line: &str) -> Option<LoggedStatement> {
     } else {
         ("parse", rest.strip_prefix("[P] ")?)
     };
+    // The run never writes a blank statement, nor counts one.
+    if sql.trim().is_empty() {
+        return None;
+    }
     Some(LoggedStatement {
         at: at.to_owned(),
         kind,
@@ -1569,6 +1632,7 @@ mod tests {
                 started_at: "2026-12-02T15:08:37Z".to_owned(),
                 database: "baseline".to_owned(),
                 role: "reader".to_owned(),
+                role_cut_short: false,
                 command: "psql -AtX -c 'SELECT 1'".to_owned(),
                 pid: None,
                 proxy_port: None,
@@ -1598,6 +1662,7 @@ mod tests {
                 started_at: String::new(),
                 database: String::new(),
                 role: String::new(),
+                role_cut_short: false,
                 command: String::new(),
                 pid: None,
                 proxy_port: None,
@@ -1848,6 +1913,7 @@ mod tests {
              2026-11-26T10:15:31Z [Q] select 1\n\
              not a statement\n\
              invalid [Q] select 2\n\
+             2026-11-26T10:15:31Z [Q]    \n\
              2026-11-26T10:15:32Z [X] select 2\n\
              2026-11-26T10:15:33Z [P] select\u{202e}3\n\
              2026-11-26T10:15:34Z [Q] select 4",
@@ -1977,5 +2043,53 @@ mod tests {
         assert!(matches!(err, RunLogError::InvalidRunId), "{err:?}");
         assert!(!err.to_string().contains("pw-pasted-id-17"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v0_1_0_role_cut_short_before_its_at_sign_is_shown_blank_by_last_and_json() {
+        let dir = temp_runs_dir("torn-legacy-role");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             started_at: 2026-12-02T15:08:37Z\n\
+             role: postgresql://admin:pw-torn-role-44",
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        copy_newest_to_in(&dir, &mut shown).unwrap();
+        let newest = read_newest_in(&dir).unwrap().unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\nstarted_at: 2026-12-02T15:08:37Z\nrole: "
+        );
+        assert_eq!(newest.summary.role_shown(), "");
+        assert!(!format!("{newest:?}").contains("pw-torn-role-44"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_output_shows_a_v0_1_0_role_redacted() {
+        let summary = RunSummary {
+            run_id: "aaaaaaaaaaaaaaaa".to_owned(),
+            started_at: String::new(),
+            database: "app".to_owned(),
+            role: "postgresql://admin:pw-debug-role-12@db/app".to_owned(),
+            role_cut_short: false,
+            command: String::new(),
+            pid: None,
+            proxy_port: None,
+            queries: None,
+        };
+
+        let debug = format!("{summary:?}");
+
+        assert!(!debug.contains("pw-debug-role-12"), "{debug}");
+        assert!(
+            debug.contains("postgresql://admin:[REDACTED]@db/app"),
+            "{debug}"
+        );
     }
 }
