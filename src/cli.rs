@@ -18,6 +18,7 @@ use crate::ledger;
 use crate::policy::{self, PolicyError};
 use crate::run::{self, RunError, RunOptions};
 use crate::runlog::{self, RunLogError};
+use crate::setup::{self, SetupError};
 use crate::signals::WaitOutcome;
 use crate::source::CredentialSource;
 use crate::source::direct::{self, DirectSource};
@@ -96,6 +97,17 @@ enum Command {
         /// The run ID to print. Omit to list recent runs.
         run_id: Option<String>,
     },
+    /// Walk through login, init and doctor for a database, with questions on the terminal.
+    ///
+    /// Safe to run again: it offers to reuse the stored login and leaves an entry already in
+    /// dbvalet.toml as it is.
+    Setup {
+        /// The database's alias. Asked for when omitted.
+        alias: Option<DatabaseAlias>,
+        /// Connect without TLS. Allowed only for a database on localhost.
+        #[arg(long)]
+        allow_plaintext: bool,
+    },
     /// Drop the temporary logins that killed runs left behind.
     ///
     /// Sweeps every database in this machine's ledger and in dbvalet.toml.
@@ -137,6 +149,8 @@ pub enum CliError {
     SerializeJson(#[from] serde_json::Error),
     #[error("no database chosen")]
     PickDatabase(#[source] io::Error),
+    #[error(transparent)]
+    Setup(#[from] SetupError),
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
@@ -357,6 +371,10 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Err(err) => Err(err.into()),
             }
         }
+        Command::Setup {
+            alias,
+            allow_plaintext,
+        } => Ok(setup::run(alias, allow_plaintext, stdout_mode, stderr_mode).await?),
         Command::Gc {
             allow_plaintext,
             json,

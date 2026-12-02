@@ -331,6 +331,33 @@ async fn check_reach(
     Ok(unreadable_tables)
 }
 
+/// The schemas of the admin's database that `init` may grant on, by name.
+pub async fn list_schemas(
+    alias: &DatabaseAlias,
+    admin: &AdminLogin,
+) -> Result<Vec<String>, InitError> {
+    let client = connect(alias, admin)
+        .await
+        .map_err(|reason| InitError::Connect {
+            alias: alias.clone(),
+            reason,
+        })?;
+    let rows = client
+        .query(
+            "SELECT schema_name::text FROM information_schema.schemata ORDER BY 1",
+            &[],
+        )
+        .await
+        .map_err(sql_failed)?;
+    Ok(user_schemas(rows.iter().map(|row| row.get(0)).collect()))
+}
+
+/// Leaves out PostgreSQL's own schemas: `pg_catalog`, `pg_toast`, `pg_temp_*` and the rest.
+fn user_schemas(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|name| name != "information_schema" && !name.starts_with("pg_"));
+    names
+}
+
 fn sql_failed(err: tokio_postgres::Error) -> InitError {
     InitError::Sql {
         reason: describe_sql_error(&err),
@@ -380,6 +407,25 @@ mod tests {
             set: true,
         };
         assert!(rights.missing().is_empty());
+    }
+
+    #[test]
+    fn postgres_own_schemas_are_left_out_of_the_user_schemas() {
+        let names = [
+            "information_schema",
+            "pg_catalog",
+            "pg_temp_3",
+            "pg_toast",
+            "pg_toast_temp_3",
+            "analytics",
+            "public",
+            "PG_upper",
+            "my_pg_stuff",
+        ];
+
+        let schemas = user_schemas(names.map(str::to_owned).to_vec());
+
+        assert_eq!(schemas, ["analytics", "public", "PG_upper", "my_pg_stuff"]);
     }
 
     #[test]

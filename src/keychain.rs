@@ -103,6 +103,25 @@ fn check_for_store(
     Ok(())
 }
 
+/// Parses a connection string that isn't stored yet, checked as `store` and `load` would.
+pub fn check(
+    alias: &DatabaseAlias,
+    connection_string: &SecretString,
+    allow_plaintext: bool,
+) -> Result<AdminLogin, KeychainError> {
+    check_for_store(alias, connection_string)?;
+    parse(alias, connection_string, allow_plaintext)
+}
+
+/// Whether the keychain holds an entry for `alias`, even one dbvalet can't read.
+pub fn contains(alias: &DatabaseAlias) -> Result<bool, KeychainError> {
+    match stored_connection_string(alias) {
+        Ok(_) | Err(KeychainError::Unreadable { .. }) => Ok(true),
+        Err(KeychainError::NoEntry { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn load(alias: &DatabaseAlias, allow_plaintext: bool) -> Result<AdminLogin, KeychainError> {
     let connection_string = stored_connection_string(alias)?;
     parse(alias, &connection_string, allow_plaintext)

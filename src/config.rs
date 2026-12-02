@@ -119,6 +119,33 @@ pub fn create(path: &Path, text: &str) -> io::Result<()> {
     created
 }
 
+/// What adding `entry` for `alias` to a `dbvalet.toml` holding `existing` takes: `None` when the
+/// file lists the alias already, otherwise the text to append. Refuses when the file, or the
+/// file with the text appended, isn't valid.
+pub fn text_to_append(
+    existing: &str,
+    alias: &DatabaseAlias,
+    entry: &str,
+) -> Result<Option<String>, String> {
+    if parse(existing)?.databases.contains_key(alias) {
+        return Ok(None);
+    }
+    let separator = match existing {
+        "" => "",
+        text if text.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    let appended = format!("{separator}{entry}");
+    parse(&format!("{existing}{appended}"))?;
+    Ok(Some(appended))
+}
+
+/// Writes `text` after the end of `path`, leaving every byte already there as it was.
+pub fn append(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    io::Write::write_all(&mut file, text.as_bytes())
+}
+
 fn parse(text: &str) -> Result<Config, String> {
     toml::from_str(text).map_err(|err| omit_quoted_values(err.message()))
 }
@@ -279,6 +306,78 @@ mod tests {
             "# a backup the leftover draft still links to\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appending_to_a_file_with_comments_adds_a_blank_line_and_the_entry_after_every_byte() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "# Databases this repo uses.\n\
+                        [databases.other] # staging\n\
+                        \n\
+                        [databases.other.roles]\n\
+                        reader = { member_of = \"dbvalet_reader\", read_only = true } # keep\n";
+
+        let appended = text_to_append(existing, &app, &reader_entry(&app))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            appended,
+            "\n[databases.app]\n\
+             max_ttl_minutes = 480\n\
+             \n\
+             [databases.app.roles]\n\
+             reader = { member_of = \"dbvalet_reader\", read_only = true }\n"
+        );
+        let config = parse(&format!("{existing}{appended}")).unwrap();
+        let other: DatabaseAlias = "other".parse().unwrap();
+        assert!(config.databases.contains_key(&other));
+        assert!(config.databases.contains_key(&app));
+    }
+
+    #[test]
+    fn appending_to_a_file_without_a_final_newline_ends_its_last_line_first() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "[databases.other.roles]\n\
+                        reader = { member_of = \"dbvalet_reader\", read_only = true }";
+
+        let appended = text_to_append(existing, &app, &reader_entry(&app))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(appended, format!("\n\n{}", reader_entry(&app)));
+    }
+
+    #[test]
+    fn a_file_that_already_lists_the_alias_gets_nothing_appended() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "[databases.app.roles]\n\
+                        writer = { member_of = \"app_writer\", read_only = false }\n";
+
+        assert_eq!(
+            text_to_append(existing, &app, &reader_entry(&app)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn an_invalid_file_gets_nothing_appended() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        let err = text_to_append("[databases.other\n", &app, &reader_entry(&app)).unwrap_err();
+
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_would_break_the_file_is_refused() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "databases = { other = { roles = { reader = \
+                        { member_of = \"dbvalet_reader\", read_only = true } } } }\n";
+
+        let err = text_to_append(existing, &app, &reader_entry(&app)).unwrap_err();
+
+        assert!(!err.is_empty());
     }
 
     #[test]

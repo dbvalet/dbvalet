@@ -1,0 +1,212 @@
+//! `dbvalet setup` on a terminal and off one, before it reaches a keychain or a database.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+
+const DBVALET: &str = env!("CARGO_BIN_EXE_dbvalet");
+const TEST_KEYCHAIN_VAR: &str = "DBVALET_TEST_KEYCHAIN";
+/// How long a wizard test may take from spawn to exit.
+const SETUP_RUN_LIMIT: Duration = Duration::from_secs(10);
+const ESCAPE: &[u8] = b"\x1b";
+
+fn empty_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// What a wizard run on a terminal showed, and how it ended.
+struct SetupRun {
+    status: ExitStatus,
+    terminal: String,
+}
+
+/// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
+/// step, waits until the terminal shows its text, then types its keys.
+fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
+    let deadline = Instant::now() + SETUP_RUN_LIMIT;
+    let pty = nix::pty::openpty(None, None).unwrap();
+    // Raw from the start, so the terminal itself never echoes what the test types.
+    let mut termios = tcgetattr(&pty.slave).unwrap();
+    cfmakeraw(&mut termios);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+    let terminal_stdout = pty.slave.try_clone().unwrap();
+    let terminal_stderr = pty.slave.try_clone().unwrap();
+    let mut cmd = Command::new(DBVALET);
+    cmd.env(TEST_KEYCHAIN_VAR, "1")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .current_dir(dir)
+        .arg("setup")
+        .args(args)
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::from(terminal_stdout))
+        .stderr(Stdio::from(terminal_stderr));
+    let mut child = cmd.spawn().unwrap();
+    // Only the child may hold the terminal's other end, so reading it ends when the run does.
+    drop(cmd);
+
+    let mut master = std::fs::File::from(pty.master);
+    let mut reader = master.try_clone().unwrap();
+    let (chunks, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        // Linux reports EIO, not EOF, once the last holder of the other end has gone.
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if chunks.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut shown = Vec::new();
+    let mut seen_up_to = 0;
+    for (text, keys) in steps {
+        loop {
+            let unseen = String::from_utf8_lossy(&shown[seen_up_to..]).into_owned();
+            if let Some(at) = unseen.find(text) {
+                seen_up_to += unseen[..at + text.len()].len();
+                break;
+            }
+            match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => shown.extend(chunk),
+                Err(_) => kill_and_fail(&mut child, &shown, &format!("never showed {text:?}")),
+            }
+        }
+        master.write_all(keys).unwrap();
+    }
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            kill_and_fail(&mut child, &shown, "still running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        shown.extend(chunk);
+    }
+    SetupRun {
+        status,
+        terminal: String::from_utf8_lossy(&shown).into_owned(),
+    }
+}
+
+fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{why}: {}", String::from_utf8_lossy(shown));
+}
+
+#[test]
+fn setup_with_piped_stdin_refuses_before_any_prompt_and_names_the_scriptable_commands() {
+    let dir = empty_dir("setup-piped-stdin");
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["setup", "app"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("needs a terminal"), "stderr: {stderr}");
+    assert!(stderr.contains("dbvalet login app"), "stderr: {stderr}");
+    assert!(stderr.contains("dbvalet init app"), "stderr: {stderr}");
+    assert!(stderr.contains("dbvalet doctor app"), "stderr: {stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!dir.join("dbvalet.toml").exists());
+}
+
+#[test]
+fn setup_with_stdout_piped_from_a_terminal_refuses_before_any_prompt() {
+    let dir = empty_dir("setup-piped-stdout");
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let terminal_stderr = pty.slave.try_clone().unwrap();
+
+    let mut child = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .arg("setup")
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(terminal_stderr))
+        .spawn()
+        .unwrap();
+    let mut shown = Vec::new();
+    // Linux ends this read with EIO, not EOF, once the child has closed the terminal.
+    let _ = std::fs::File::from(pty.master).read_to_end(&mut shown);
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    let status = child.wait().unwrap();
+    let terminal = String::from_utf8_lossy(&shown);
+
+    assert_eq!(status.code(), Some(1), "terminal: {terminal}");
+    assert!(
+        terminal.contains("needs a terminal"),
+        "terminal: {terminal}"
+    );
+    assert!(
+        terminal.contains("dbvalet login <alias>"),
+        "terminal: {terminal}"
+    );
+    assert!(!terminal.contains("Alias"), "terminal: {terminal}");
+    assert!(stdout.is_empty());
+}
+
+#[test]
+fn escape_at_the_alias_prompt_exits_non_zero_and_writes_nothing() {
+    let dir = empty_dir("setup-escape-alias");
+
+    let run = answer_setup(&dir, &[], &[("Alias for this database", ESCAPE)]);
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(
+        run.terminal.contains("setup cancelled"),
+        "terminal: {}",
+        run.terminal
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "wrote {left:?}");
+}
+
+#[test]
+fn a_malformed_connection_string_is_refused_at_the_prompt_without_being_shown() {
+    let dir = empty_dir("setup-malformed-url");
+
+    let run = answer_setup(
+        &dir,
+        &["setup-malformed"],
+        &[
+            (
+                "Admin connection string",
+                b"postgresql://admin:pw-setup-bad-41c@\r",
+            ),
+            ("it names no host", ESCAPE),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(
+        !run.terminal.contains("pw-setup-bad-41c"),
+        "terminal: {}",
+        run.terminal
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "wrote {left:?}");
+}

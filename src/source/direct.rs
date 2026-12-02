@@ -29,7 +29,7 @@ mod teardown;
 use connect::{connect, connect_with_cancel_tls};
 pub use doctor::{Check, doctor};
 use group_role::{AdminGrants, GroupRoleStatus, inspect_group_role, read_admin_grants};
-pub use init::{InitError, InitReport, init};
+pub use init::{InitError, InitReport, init, list_schemas};
 use teardown::DropFailure;
 
 /// For the whole admin connection: TCP, startup, authentication and its first setting.
