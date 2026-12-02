@@ -120,7 +120,32 @@ pub fn create(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str(text).map_err(|err| err.message().to_owned())
+    toml::from_str(text).map_err(|err| omit_quoted_values(err.message()))
+}
+
+/// Replaces double-quoted string literals in serde/TOML diagnostics so a credential pasted
+/// into a wrong config field is never echoed in plain, styled, or JSON error messages.
+fn omit_quoted_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        out.push_str("<omitted>");
+        let mut escaped = false;
+        for inner in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if inner == '\\' {
+                escaped = true;
+            } else if inner == '"' {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -269,5 +294,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("nonzero"), "{err}");
+    }
+
+    #[test]
+    fn a_credential_pasted_into_a_config_field_is_omitted_from_parse_errors() {
+        let secret = "pw-toml-leak-77c3";
+        let err = parse(&format!(
+            r#"
+            [databases.app]
+            max_ttl_minutes = "postgresql://admin:{secret}@db.example.test/app"
+
+            [databases.app.roles]
+            reader = {{ member_of = "dbvalet_reader", read_only = true }}
+            "#
+        ))
+        .unwrap_err();
+        assert!(!err.contains(secret), "{err}");
+        assert!(!err.contains("postgresql://"), "{err}");
+        assert!(err.contains("<omitted>"), "{err}");
     }
 }

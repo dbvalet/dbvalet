@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
@@ -20,12 +21,16 @@ use crate::runlog::{self, RunLogError};
 use crate::signals::WaitOutcome;
 use crate::source::CredentialSource;
 use crate::source::direct::{self, DirectSource};
+use crate::ui::{self, ColorChoice, GcDatabaseOutcome, InitConfigOutcome, Spinner, StyleMode};
 
 const INITIAL_STDIN_CAPACITY: usize = 256;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
 pub struct Cli {
+    /// When to use color and terminal styling.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
     #[command(subcommand)]
     command: Command,
 }
@@ -42,6 +47,9 @@ enum Command {
         /// Connect without TLS. Allowed only for a database on localhost.
         #[arg(long)]
         allow_plaintext: bool,
+        /// Output results as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Prepare a database for read-only runs: create dbvalet_reader and let it read the tables.
     ///
@@ -91,6 +99,9 @@ enum Command {
         /// Connect without TLS. Allowed only for a database on localhost.
         #[arg(long)]
         allow_plaintext: bool,
+        /// Output results as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -118,21 +129,41 @@ pub enum CliError {
     RunLog(#[from] RunLogError),
     #[error("couldn't write to stdout")]
     WriteStdout(#[source] io::Error),
+    #[error("couldn't format JSON output")]
+    SerializeJson(#[from] serde_json::Error),
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
+    let stdout_mode = StyleMode::for_stdout(cli.color);
+    let stderr_mode = StyleMode::for_stderr(cli.color);
+    let animate_stderr = io::stderr().is_terminal() && stderr_mode.is_styled();
+
     match cli.command {
         Command::Login { alias } => {
-            let connection_string = read_connection_string(&alias)?;
+            let connection_string = read_connection_string(&alias, stderr_mode)?;
+            let started = Instant::now();
             keychain::store(&alias, connection_string)?;
-            println!("Stored the admin login for `{alias}` in the OS keychain.");
+            let elapsed = started.elapsed();
+            let mut stdout = io::stdout().lock();
+            write_stdout(
+                &mut stdout,
+                ui::format_login_stored(&alias, elapsed, stdout_mode).as_bytes(),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor {
             alias,
             allow_plaintext,
+            json,
         } => {
-            let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
+            let started = Instant::now();
+            let cwd = match std::env::current_dir().map_err(CliError::CurrentDirectory) {
+                Ok(cwd) => cwd,
+                Err(err) if json => {
+                    return write_doctor_json_error(&alias, started.elapsed(), &err);
+                }
+                Err(err) => return Err(err),
+            };
             let roles = match config::find_and_load(&cwd) {
                 Ok(config) => config
                     .databases
@@ -140,12 +171,23 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     .map(|policy| policy.roles.clone())
                     .unwrap_or_default(),
                 Err(ConfigError::NotFound { .. }) => BTreeMap::new(),
+                Err(err) if json => {
+                    return write_doctor_json_error(&alias, started.elapsed(), &err);
+                }
                 Err(err) => return Err(err.into()),
             };
+            let spinner = Spinner::start(format!("Checking `{alias}`…"), animate_stderr && !json);
             let checks = direct::doctor(&alias, allow_plaintext, &roles).await;
-            for check in &checks {
-                println!("{check}");
-            }
+            spinner.finish().await;
+            let elapsed = started.elapsed();
+
+            let rendered = if json {
+                ui::format_doctor_json(&alias, &checks, elapsed, None)?
+            } else {
+                ui::format_doctor(&alias, &checks, elapsed, stdout_mode)
+            };
+            let mut stdout = io::stdout().lock();
+            write_stdout(&mut stdout, rendered.as_bytes())?;
             let all_passed = checks.iter().all(|check| check.passed);
             Ok(if all_passed {
                 ExitCode::SUCCESS
@@ -160,62 +202,93 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         } => {
             let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
             let admin = keychain::load(&alias, allow_plaintext)?;
-            let report = direct::init(&alias, &admin, &schemas).await?;
-            let schema_list = schemas
-                .iter()
-                .map(|schema| format!("`{schema}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
-                "dbvalet_reader can read the tables in {schema_list} of database `{}`.",
-                report.database
+            let started = Instant::now();
+            let spinner = Spinner::start(
+                format!("Preparing `dbvalet_reader` on `{alias}`…"),
+                animate_stderr,
             );
-            for (schema, count) in &report.unreadable_tables {
-                println!(
-                    "{count} existing tables in `{schema}` stay unreadable because another role \
-                     owns them: their owner must GRANT SELECT on them TO dbvalet_reader."
-                );
-            }
-            println!(
-                "Tables that `{}` creates later in {schema_list} will be readable too. \
-                 Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.",
-                admin.user()
-            );
+            let report = direct::init(&alias, &admin, &schemas).await;
+            spinner.finish().await;
+            let report = report?;
+            let elapsed = started.elapsed();
+
             let entry = config::reader_entry(&alias);
-            let existing = match config::find(&cwd) {
-                Some(path) => path,
+            let existing = config::find(&cwd);
+            let (outcome, exit) = match existing.as_deref() {
+                Some(path) => (
+                    InitConfigOutcome::AlreadyExists {
+                        path,
+                        entry: &entry,
+                    },
+                    ExitCode::SUCCESS,
+                ),
                 None => {
                     let path = cwd.join(config::FILE_NAME);
                     match config::create(&path, &entry) {
                         Ok(()) => {
-                            println!("\nCreated {} with a `reader` role.", path.display());
+                            let rendered = ui::format_init(
+                                &alias,
+                                admin.user(),
+                                &schemas,
+                                &report,
+                                &InitConfigOutcome::Created(&path),
+                                elapsed,
+                                stdout_mode,
+                            );
+                            let mut stdout = io::stdout().lock();
+                            write_stdout(&mut stdout, rendered.as_bytes())?;
                             return Ok(ExitCode::SUCCESS);
                         }
                         // Another init in this directory created it first.
                         Err(err)
                             if err.kind() == io::ErrorKind::AlreadyExists && path.is_file() =>
                         {
-                            path
+                            let rendered = ui::format_init(
+                                &alias,
+                                admin.user(),
+                                &schemas,
+                                &report,
+                                &InitConfigOutcome::AlreadyExists {
+                                    path: &path,
+                                    entry: &entry,
+                                },
+                                elapsed,
+                                stdout_mode,
+                            );
+                            let mut stdout = io::stdout().lock();
+                            write_stdout(&mut stdout, rendered.as_bytes())?;
+                            return Ok(ExitCode::SUCCESS);
                         }
                         // The grants are in place, so the entry is still worth having.
                         Err(err) => {
-                            let _ = writeln!(
+                            let _ = write!(
                                 io::stderr(),
-                                "dbvalet: couldn't create {}: {err}",
-                                path.display()
+                                "{}",
+                                ui::format_error(
+                                    &format_args!("couldn't create {}: {err}", path.display()),
+                                    stderr_mode
+                                )
                             );
-                            println!("\nAdd this entry to a {}:\n\n{entry}", config::FILE_NAME);
-                            return Ok(ExitCode::FAILURE);
+                            (
+                                InitConfigOutcome::CreateFailed { entry: &entry },
+                                ExitCode::FAILURE,
+                            )
                         }
                     }
                 }
             };
-            println!(
-                "\n{} already exists, so dbvalet left it unchanged. \
-                 Add this entry to it if it's missing:\n\n{entry}",
-                existing.display()
+            let rendered = ui::format_init(
+                &alias,
+                admin.user(),
+                &schemas,
+                &report,
+                &outcome,
+                elapsed,
+                stdout_mode,
             );
-            Ok(ExitCode::SUCCESS)
+            let mut stdout = io::stdout().lock();
+            write_stdout(&mut stdout, rendered.as_bytes())?;
+            Ok(exit)
         }
         Command::Run {
             db,
@@ -266,36 +339,18 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Err(err) => Err(err.into()),
             }
         }
-        Command::Gc { allow_plaintext } => {
-            let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
-            // Without the ledger no database can be swept safely, so none is tried.
-            let mut aliases = match ledger::aliases() {
-                Ok(aliases) => aliases,
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "dbvalet: {err}");
-                    return Ok(ExitCode::FAILURE);
-                }
-            };
-            match config::find_and_load(&cwd) {
-                Ok(config) => aliases.extend(config.databases.into_keys()),
-                Err(ConfigError::NotFound { .. }) => {}
-                Err(err) => return Err(err.into()),
-            }
-            if aliases.is_empty() {
-                print_line(format_args!(
-                    "nothing to clean up: no database in the ledger or in {}",
-                    config::FILE_NAME
-                ));
-            }
-            let mut all_swept = true;
-            for alias in &aliases {
-                all_swept &= gc(alias, allow_plaintext).await;
-            }
-            Ok(if all_swept {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
+        Command::Gc {
+            allow_plaintext,
+            json,
+        } => {
+            run_gc(
+                allow_plaintext,
+                json,
+                stdout_mode,
+                stderr_mode,
+                animate_stderr,
+            )
+            .await
         }
     }
 }
@@ -309,39 +364,149 @@ fn write_stdout(stdout: &mut impl Write, bytes: &[u8]) -> Result<(), CliError> {
     }
 }
 
-/// Sweeps one database and prints what it dropped. Returns whether nothing failed.
-async fn gc(alias: &DatabaseAlias, allow_plaintext: bool) -> bool {
+fn write_doctor_json_error(
+    alias: &DatabaseAlias,
+    elapsed: std::time::Duration,
+    err: &dyn fmt::Display,
+) -> Result<ExitCode, CliError> {
+    let rendered = ui::format_doctor_json(alias, &[], elapsed, Some(&err.to_string()))?;
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
+    Ok(ExitCode::FAILURE)
+}
+
+fn write_gc_json_error(err: &dyn fmt::Display) -> Result<ExitCode, CliError> {
+    let rendered = ui::format_gc_json(&[], false, Some(&err.to_string()))?;
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
+    Ok(ExitCode::FAILURE)
+}
+
+async fn run_gc(
+    allow_plaintext: bool,
+    json: bool,
+    stdout_mode: StyleMode,
+    stderr_mode: StyleMode,
+    animate_stderr: bool,
+) -> Result<ExitCode, CliError> {
+    let cwd = match std::env::current_dir().map_err(CliError::CurrentDirectory) {
+        Ok(cwd) => cwd,
+        Err(err) if json => return write_gc_json_error(&err),
+        Err(err) => return Err(err),
+    };
+    // Without the ledger no database can be swept safely, so none is tried.
+    let mut aliases = match ledger::aliases() {
+        Ok(aliases) => aliases,
+        Err(err) => {
+            if json {
+                return write_gc_json_error(&err);
+            }
+            let _ = write!(io::stderr(), "{}", ui::format_error(&err, stderr_mode));
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    match config::find_and_load(&cwd) {
+        Ok(config) => aliases.extend(config.databases.into_keys()),
+        Err(ConfigError::NotFound { .. }) => {}
+        Err(err) if json => return write_gc_json_error(&err),
+        Err(err) => return Err(err.into()),
+    }
+
+    if !json && !stdout_mode.is_styled() {
+        if aliases.is_empty() {
+            print_line(format_args!(
+                "nothing to clean up: no database in the ledger or in {}",
+                config::FILE_NAME
+            ));
+        }
+        let mut all_swept = true;
+        for alias in &aliases {
+            all_swept &= gc_plain(alias, allow_plaintext).await;
+        }
+        return Ok(if all_swept {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    let started = Instant::now();
+    let spinner = Spinner::start("Sweeping leftover logins…", animate_stderr && !json);
+    let mut outcomes = Vec::with_capacity(aliases.len());
+    for alias in &aliases {
+        outcomes.push(gc_collect(alias, allow_plaintext).await);
+    }
+    spinner.finish().await;
+    let elapsed = started.elapsed();
+
+    let all_swept = outcomes.iter().all(|outcome| outcome.errors.is_empty());
+    let rendered = if json {
+        ui::format_gc_json(&outcomes, all_swept, None)?
+    } else {
+        ui::format_gc_styled(&outcomes, !aliases.is_empty(), elapsed)
+    };
+    let mut stdout = io::stdout().lock();
+    write_stdout(&mut stdout, rendered.as_bytes())?;
+    Ok(if all_swept {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Sweeps one database and collects its structured outcome for styled or JSON rendering.
+async fn gc_collect(alias: &DatabaseAlias, allow_plaintext: bool) -> GcDatabaseOutcome {
     let admin = match keychain::load(alias, allow_plaintext) {
         Ok(admin) => admin,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "dbvalet: `{alias}`: {err}");
-            return false;
+            return GcDatabaseOutcome {
+                alias: alias.as_str().to_owned(),
+                dropped: Vec::new(),
+                already_gone: Vec::new(),
+                errors: vec![err.to_string()],
+            };
         }
     };
-    let report = match DirectSource::new(alias.clone(), admin).sweep().await {
-        Ok(report) => report,
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "dbvalet: `{alias}`: {err}");
-            return false;
-        }
-    };
-    for login in &report.dropped {
+    match DirectSource::new(alias.clone(), admin).sweep().await {
+        Ok(report) => GcDatabaseOutcome {
+            alias: alias.as_str().to_owned(),
+            dropped: report.dropped,
+            already_gone: report.already_gone,
+            errors: report
+                .failures
+                .into_iter()
+                .map(|err| err.to_string())
+                .collect(),
+        },
+        Err(err) => GcDatabaseOutcome {
+            alias: alias.as_str().to_owned(),
+            dropped: Vec::new(),
+            already_gone: Vec::new(),
+            errors: vec![err.to_string()],
+        },
+    }
+}
+
+/// Sweeps one database and prints plain v0.1.0 lines. Returns whether nothing failed.
+async fn gc_plain(alias: &DatabaseAlias, allow_plaintext: bool) -> bool {
+    let outcome = gc_collect(alias, allow_plaintext).await;
+    for login in &outcome.dropped {
         print_line(format_args!(
             "`{alias}`: dropped the leftover login `{login}`"
         ));
     }
-    for login in &report.already_gone {
+    for login in &outcome.already_gone {
         print_line(format_args!(
             "`{alias}`: removed the ledger entry for `{login}`, whose login was already gone"
         ));
     }
-    for err in &report.failures {
+    for err in &outcome.errors {
         let _ = writeln!(io::stderr(), "dbvalet: `{alias}`: {err}");
     }
-    if report.dropped.is_empty() && report.already_gone.is_empty() && report.failures.is_empty() {
+    if outcome.dropped.is_empty() && outcome.already_gone.is_empty() && outcome.errors.is_empty() {
         print_line(format_args!("`{alias}`: nothing to clean up"));
     }
-    report.failures.is_empty()
+    outcome.errors.is_empty()
 }
 
 /// Prints a line of `gc`'s report. A closed stdout mustn't stop the sweep of the next database.
@@ -362,9 +527,12 @@ fn exit_code(outcome: WaitOutcome) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))
 }
 
-fn read_connection_string(alias: &DatabaseAlias) -> Result<SecretString, CliError> {
+fn read_connection_string(
+    alias: &DatabaseAlias,
+    stderr_mode: StyleMode,
+) -> Result<SecretString, CliError> {
     if io::stdin().is_terminal() {
-        let prompt = format!("Admin connection string for `{alias}`: ");
+        let prompt = ui::format_login_prompt(alias, stderr_mode);
         return read_prompt_secret(prompt, rpassword::ConfigBuilder::new().build());
     }
     read_secret_line(io::stdin())
@@ -463,5 +631,35 @@ mod tests {
             exit_code(WaitOutcome::SignalledBeforeSpawn(2)),
             ExitCode::from(130)
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_and_gc_json_never_expose_a_stored_credential() {
+        let alias: DatabaseAlias = "cli-json-secret-test".parse().unwrap();
+        let secret_pw = "pw-json-redact-88f1a";
+        let conn = format!("postgresql://test_admin:{secret_pw}@127.0.0.1:1/testdb");
+        keychain::store(&alias, SecretString::from(conn.clone())).unwrap();
+
+        let checks = direct::doctor(&alias, true, &BTreeMap::new()).await;
+        let doctor_json =
+            ui::format_doctor_json(&alias, &checks, std::time::Duration::from_millis(12), None)
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&doctor_json).unwrap();
+        assert_eq!(parsed["alias"], "cli-json-secret-test");
+        assert_eq!(parsed["checks"][0]["passed"], true);
+        assert!(
+            !doctor_json.contains(secret_pw),
+            "doctor json leaked password"
+        );
+        assert!(
+            !doctor_json.contains(&conn),
+            "doctor json leaked connection string"
+        );
+
+        let gc_outcome = gc_collect(&alias, true).await;
+        let gc_json = ui::format_gc_json(&[gc_outcome], false, None).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&gc_json).unwrap();
+        assert!(!gc_json.contains(secret_pw), "gc json leaked password");
+        assert!(!gc_json.contains(&conn), "gc json leaked connection string");
     }
 }
