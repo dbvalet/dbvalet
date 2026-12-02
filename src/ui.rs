@@ -1,0 +1,637 @@
+//! Restrained emerald & slate terminal styling, plain non-TTY fallbacks, and JSON reports.
+
+use std::fmt::{self, Write as _};
+use std::io::{self, IsTerminal};
+use std::path::Path;
+use std::time::Duration;
+
+use anstyle::{AnsiColor, Color, Effects, Style};
+use clap::ValueEnum;
+use serde::Serialize;
+
+use crate::DatabaseAlias;
+use crate::config;
+use crate::source::direct::{Check, InitReport};
+
+mod spinner;
+pub use spinner::Spinner;
+
+const EMERALD: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
+const EMERALD_BOLD: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::Green)))
+    .effects(Effects::BOLD);
+const CORAL: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
+const CORAL_BOLD: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::Red)))
+    .effects(Effects::BOLD);
+const AMBER: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+const MUTED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack)));
+const BOLD: Style = Style::new().effects(Effects::BOLD);
+
+const MILLIS_PER_SECOND: u128 = 1_000;
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 3_600;
+
+/// When to emit ANSI color and box-drawing styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Resolved rendering mode for a single stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleMode {
+    Styled,
+    Plain,
+}
+
+impl StyleMode {
+    /// Resolves `choice` against whether the target stream is a TTY and `NO_COLOR` is set.
+    pub fn resolve(choice: ColorChoice, is_tty: bool, no_color: bool) -> Self {
+        match choice {
+            ColorChoice::Always => Self::Styled,
+            ColorChoice::Never => Self::Plain,
+            ColorChoice::Auto => {
+                if is_tty && !no_color {
+                    Self::Styled
+                } else {
+                    Self::Plain
+                }
+            }
+        }
+    }
+
+    pub fn for_stdout(choice: ColorChoice) -> Self {
+        Self::resolve(choice, io::stdout().is_terminal(), no_color_env())
+    }
+
+    pub fn for_stderr(choice: ColorChoice) -> Self {
+        Self::resolve(choice, io::stderr().is_terminal(), no_color_env())
+    }
+
+    pub fn is_styled(self) -> bool {
+        matches!(self, Self::Styled)
+    }
+}
+
+fn no_color_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// Formats `duration` compactly for terminal footers (`142ms`, `1.4s`, `4m 12s`, `1h 04m`).
+pub fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < MILLIS_PER_SECOND {
+        return format!("{millis}ms");
+    }
+    let secs = duration.as_secs();
+    if secs < SECONDS_PER_MINUTE {
+        let tenths = (duration.subsec_millis() / 100) % 10;
+        return format!("{secs}.{tenths}s");
+    }
+    if secs < SECONDS_PER_HOUR {
+        let mins = secs / SECONDS_PER_MINUTE;
+        let rem_secs = secs % SECONDS_PER_MINUTE;
+        return format!("{mins}m {rem_secs:02}s");
+    }
+    let hours = secs / SECONDS_PER_HOUR;
+    let mins = (secs % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+    format!("{hours}h {mins:02}m")
+}
+
+/// Prompt prefix for `dbvalet login <alias>`.
+pub fn format_login_prompt(alias: &DatabaseAlias, mode: StyleMode) -> String {
+    match mode {
+        StyleMode::Plain => format!("Admin connection string for `{alias}`: "),
+        StyleMode::Styled => {
+            format!("{EMERALD}◆{EMERALD:#} Admin connection string for {BOLD}{alias}{BOLD:#}: ")
+        }
+    }
+}
+
+/// Confirmation message after storing an admin login.
+pub fn format_login_stored(alias: &DatabaseAlias, mode: StyleMode) -> String {
+    match mode {
+        StyleMode::Plain => format!("Stored the admin login for `{alias}` in the OS keychain.\n"),
+        StyleMode::Styled => format!(
+            "{EMERALD_BOLD}✓{EMERALD_BOLD:#} Stored the admin login for {BOLD}{alias}{BOLD:#} in the OS keychain.\n\
+             {MUTED}  next  dbvalet init {alias}   ·   dbvalet doctor {alias}{MUTED:#}\n"
+        ),
+    }
+}
+
+/// Formats `dbvalet doctor`'s check report.
+pub fn format_doctor(
+    alias: &DatabaseAlias,
+    checks: &[Check],
+    elapsed: Duration,
+    mode: StyleMode,
+) -> String {
+    if !mode.is_styled() {
+        let mut out = String::new();
+        for check in checks {
+            let _ = writeln!(out, "{check}");
+        }
+        return out;
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{MUTED}╭{MUTED:#} {BOLD}dbvalet doctor{BOLD:#} {MUTED}·{MUTED:#} {BOLD}{alias}{BOLD:#}"
+    );
+    let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+    for check in checks {
+        if check.passed {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  {}",
+                check.message
+            );
+        } else {
+            let (headline, hint) = split_failure_hint(&check.message);
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {CORAL_BOLD}✗{CORAL_BOLD:#}  {CORAL}{headline}{CORAL:#}"
+            );
+            if let Some(hint) = hint {
+                let _ = writeln!(out, "{MUTED}│{MUTED:#}     {MUTED}hint:{MUTED:#} {hint}");
+            }
+        }
+    }
+    let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+
+    let failed = checks.iter().filter(|check| !check.passed).count();
+    let total = checks.len();
+    let timing = format_duration(elapsed);
+    if failed == 0 {
+        let noun = if total == 1 { "check" } else { "checks" };
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {EMERALD_BOLD}{total} {noun} passed{EMERALD_BOLD:#} {MUTED}in {timing}{MUTED:#}"
+        );
+    } else {
+        let noun = if total == 1 { "check" } else { "checks" };
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {CORAL_BOLD}{failed} of {total} {noun} failed{CORAL_BOLD:#} {MUTED}in {timing}{MUTED:#}"
+        );
+    }
+    out
+}
+
+/// Splits `<failure>: <remediation>` when a failed doctor check carries fix advice after `: `.
+fn split_failure_hint(message: &str) -> (&str, Option<&str>) {
+    match message.split_once(": ") {
+        Some((head, tail)) if !tail.is_empty() => (head, Some(tail)),
+        _ => (message, None),
+    }
+}
+
+#[derive(Serialize)]
+struct DoctorJsonReport<'a> {
+    alias: &'a str,
+    passed: bool,
+    duration_ms: u64,
+    checks: Vec<DoctorJsonCheck<'a>>,
+}
+
+#[derive(Serialize)]
+struct DoctorJsonCheck<'a> {
+    passed: bool,
+    message: &'a str,
+}
+
+/// Serializes `dbvalet doctor`'s report as pretty JSON.
+pub fn format_doctor_json(
+    alias: &DatabaseAlias,
+    checks: &[Check],
+    elapsed: Duration,
+) -> Result<String, serde_json::Error> {
+    let report = DoctorJsonReport {
+        alias: alias.as_str(),
+        passed: checks.iter().all(|check| check.passed),
+        duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        checks: checks
+            .iter()
+            .map(|check| DoctorJsonCheck {
+                passed: check.passed,
+                message: &check.message,
+            })
+            .collect(),
+    };
+    let mut json = serde_json::to_string_pretty(&report)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// What `dbvalet init` did with `dbvalet.toml`.
+pub enum InitConfigOutcome<'a> {
+    Created(&'a Path),
+    AlreadyExists { path: &'a Path, entry: &'a str },
+    CreateFailed { entry: &'a str },
+}
+
+/// Formats `dbvalet init`'s summary output.
+pub fn format_init(
+    alias: &DatabaseAlias,
+    admin_user: &str,
+    schemas: &[String],
+    report: &InitReport,
+    config_outcome: &InitConfigOutcome<'_>,
+    elapsed: Duration,
+    mode: StyleMode,
+) -> String {
+    let schema_list = schemas
+        .iter()
+        .map(|schema| format!("`{schema}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if !mode.is_styled() {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "dbvalet_reader can read the tables in {schema_list} of database `{}`.",
+            report.database
+        );
+        for (schema, count) in &report.unreadable_tables {
+            let _ = writeln!(
+                out,
+                "{count} existing tables in `{schema}` stay unreadable because another role \
+                 owns them: their owner must GRANT SELECT on them TO dbvalet_reader."
+            );
+        }
+        let _ = writeln!(
+            out,
+            "Tables that `{admin_user}` creates later in {schema_list} will be readable too. \
+             Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader."
+        );
+        match config_outcome {
+            InitConfigOutcome::Created(path) => {
+                let _ = writeln!(out, "\nCreated {} with a `reader` role.", path.display());
+            }
+            InitConfigOutcome::AlreadyExists { path, entry } => {
+                let _ = writeln!(
+                    out,
+                    "\n{} already exists, so dbvalet left it unchanged. \
+                     Add this entry to it if it's missing:\n\n{entry}",
+                    path.display()
+                );
+            }
+            InitConfigOutcome::CreateFailed { entry } => {
+                let _ = writeln!(
+                    out,
+                    "\nAdd this entry to a {}:\n\n{entry}",
+                    config::FILE_NAME
+                );
+            }
+        }
+        return out;
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{MUTED}╭{MUTED:#} {BOLD}dbvalet init{BOLD:#} {MUTED}·{MUTED:#} {BOLD}{alias}{BOLD:#}"
+    );
+    let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+    let _ = writeln!(
+        out,
+        "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  dbvalet_reader can read the tables in {schema_list} of database `{}`.",
+        report.database
+    );
+    for (schema, count) in &report.unreadable_tables {
+        let _ = writeln!(
+            out,
+            "{MUTED}│{MUTED:#}  {AMBER}!{AMBER:#}  {count} existing tables in `{schema}` stay unreadable because another role owns them"
+        );
+        let _ = writeln!(
+            out,
+            "{MUTED}│{MUTED:#}     {MUTED}hint:{MUTED:#} their owner must GRANT SELECT on them TO dbvalet_reader."
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  Tables that `{admin_user}` creates later in {schema_list} will be readable too."
+    );
+    match config_outcome {
+        InitConfigOutcome::Created(path) => {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  Created {} with a `reader` role.",
+                path.display()
+            );
+            let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+            let _ = writeln!(
+                out,
+                "{MUTED}╰{MUTED:#} {EMERALD_BOLD}ready{EMERALD_BOLD:#} {MUTED}in {}  ·  next: dbvalet doctor {alias}{MUTED:#}",
+                format_duration(elapsed)
+            );
+        }
+        InitConfigOutcome::AlreadyExists { path, entry } => {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  {} already exists, left unchanged. Add if missing:",
+                path.display()
+            );
+            let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+            for line in entry.lines() {
+                let _ = writeln!(out, "{MUTED}│{MUTED:#}     {line}");
+            }
+            let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+            let _ = writeln!(
+                out,
+                "{MUTED}╰{MUTED:#} {EMERALD_BOLD}grants applied{EMERALD_BOLD:#} {MUTED}in {}{MUTED:#}",
+                format_duration(elapsed)
+            );
+        }
+        InitConfigOutcome::CreateFailed { entry } => {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {AMBER}!{AMBER:#}  Add this entry to a {}:",
+                config::FILE_NAME
+            );
+            let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+            for line in entry.lines() {
+                let _ = writeln!(out, "{MUTED}│{MUTED:#}     {line}");
+            }
+            let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+            let _ = writeln!(
+                out,
+                "{MUTED}╰{MUTED:#} {AMBER}grants applied, config not written{AMBER:#} {MUTED}in {}{MUTED:#}",
+                format_duration(elapsed)
+            );
+        }
+    }
+    out
+}
+
+/// Result of sweeping one database alias in `dbvalet gc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GcDatabaseOutcome {
+    pub alias: String,
+    pub dropped: Vec<String>,
+    pub already_gone: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Formats `dbvalet gc`'s TTY styled summary. Plain mode streams per database in `cli.rs`.
+pub fn format_gc_styled(
+    outcomes: &[GcDatabaseOutcome],
+    has_targets: bool,
+    elapsed: Duration,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{MUTED}╭{MUTED:#} {BOLD}dbvalet gc{BOLD:#}");
+    let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+    if !has_targets {
+        let _ = writeln!(
+            out,
+            "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  nothing to clean up: no database in the ledger or in {}",
+            config::FILE_NAME
+        );
+        let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {EMERALD_BOLD}clean{EMERALD_BOLD:#} {MUTED}in {}{MUTED:#}",
+            format_duration(elapsed)
+        );
+        return out;
+    }
+
+    let mut total_dropped = 0usize;
+    let mut total_errors = 0usize;
+    for outcome in outcomes {
+        total_dropped += outcome.dropped.len();
+        total_errors += outcome.errors.len();
+        for login in &outcome.dropped {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  {BOLD}{}{BOLD:#}  dropped leftover login `{login}`",
+                outcome.alias
+            );
+        }
+        for login in &outcome.already_gone {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  {BOLD}{}{BOLD:#}  removed ledger entry for `{login}` (already gone)",
+                outcome.alias
+            );
+        }
+        for err in &outcome.errors {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {CORAL_BOLD}✗{CORAL_BOLD:#}  {BOLD}{}{BOLD:#}  {CORAL}{err}{CORAL:#}",
+                outcome.alias
+            );
+        }
+        if outcome.dropped.is_empty()
+            && outcome.already_gone.is_empty()
+            && outcome.errors.is_empty()
+        {
+            let _ = writeln!(
+                out,
+                "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  {BOLD}{}{BOLD:#}  {MUTED}nothing to clean up{MUTED:#}",
+                outcome.alias
+            );
+        }
+    }
+
+    let _ = writeln!(out, "{MUTED}│{MUTED:#}");
+    let timing = format_duration(elapsed);
+    if total_errors > 0 {
+        let noun = if total_errors == 1 { "error" } else { "errors" };
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {CORAL_BOLD}{total_errors} {noun}{CORAL_BOLD:#} {MUTED}in {timing}{MUTED:#}"
+        );
+    } else if total_dropped > 0 {
+        let noun = if total_dropped == 1 {
+            "login"
+        } else {
+            "logins"
+        };
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {EMERALD_BOLD}{total_dropped} {noun} dropped{EMERALD_BOLD:#} {MUTED}in {timing}{MUTED:#}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{MUTED}╰{MUTED:#} {EMERALD_BOLD}clean{EMERALD_BOLD:#} {MUTED}in {timing}{MUTED:#}"
+        );
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct GcJsonReport<'a> {
+    ok: bool,
+    databases: &'a [GcDatabaseOutcome],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+/// Serializes `dbvalet gc`'s report as pretty JSON.
+pub fn format_gc_json(
+    outcomes: &[GcDatabaseOutcome],
+    ok: bool,
+    error: Option<&str>,
+) -> Result<String, serde_json::Error> {
+    let report = GcJsonReport {
+        ok,
+        databases: outcomes,
+        error,
+    };
+    let mut json = serde_json::to_string_pretty(&report)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Formats a top-level CLI error for stderr.
+pub fn format_error(err: &dyn fmt::Display, mode: StyleMode) -> String {
+    match mode {
+        StyleMode::Plain => format!("dbvalet: {err}\n"),
+        StyleMode::Styled => format!("{CORAL_BOLD}✗ dbvalet:{CORAL_BOLD:#} {err}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_ansi(text: &str) -> bool {
+        text.contains('\x1b')
+    }
+
+    #[test]
+    fn color_auto_disables_styling_when_not_a_tty_or_no_color_is_set() {
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Auto, true, false),
+            StyleMode::Styled
+        );
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Auto, false, false),
+            StyleMode::Plain
+        );
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Auto, true, true),
+            StyleMode::Plain
+        );
+    }
+
+    #[test]
+    fn color_always_and_never_override_tty_and_no_color() {
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Always, false, true),
+            StyleMode::Styled
+        );
+        assert_eq!(
+            StyleMode::resolve(ColorChoice::Never, true, false),
+            StyleMode::Plain
+        );
+    }
+
+    #[test]
+    fn format_duration_picks_readable_units_across_scales() {
+        assert_eq!(format_duration(Duration::from_millis(42)), "42ms");
+        assert_eq!(format_duration(Duration::from_millis(1_450)), "1.4s");
+        assert_eq!(format_duration(Duration::from_secs(252)), "4m 12s");
+        assert_eq!(format_duration(Duration::from_secs(3_840)), "1h 04m");
+    }
+
+    #[test]
+    fn doctor_plain_mode_preserves_v0_1_0_lines_without_ansi() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let checks = vec![
+            Check {
+                passed: true,
+                message: "the keychain holds an admin login for `app`".to_owned(),
+            },
+            Check {
+                passed: false,
+                message: "admin lacks CREATEROLE: grant CREATEROLE".to_owned(),
+            },
+        ];
+
+        let plain = format_doctor(&alias, &checks, Duration::from_millis(85), StyleMode::Plain);
+        assert!(!has_ansi(&plain));
+        assert_eq!(
+            plain,
+            "ok   the keychain holds an admin login for `app`\n\
+             FAIL admin lacks CREATEROLE: grant CREATEROLE\n"
+        );
+    }
+
+    #[test]
+    fn doctor_styled_mode_renders_emerald_checks_coral_hints_and_timing() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let checks = vec![
+            Check {
+                passed: true,
+                message: "the keychain holds an admin login for `app`".to_owned(),
+            },
+            Check {
+                passed: false,
+                message: "admin lacks CREATEROLE: run ALTER ROLE app_admin CREATEROLE".to_owned(),
+            },
+        ];
+
+        let styled = format_doctor(
+            &alias,
+            &checks,
+            Duration::from_millis(142),
+            StyleMode::Styled,
+        );
+        assert!(has_ansi(&styled));
+        assert!(styled.contains("✓"));
+        assert!(styled.contains("✗"));
+        assert!(styled.contains("hint:"));
+        assert!(styled.contains("1 of 2 checks failed"));
+        assert!(styled.contains("142ms"));
+    }
+
+    #[test]
+    fn doctor_json_output_is_valid_json_without_ansi() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let checks = vec![Check {
+            passed: true,
+            message: "TLS verify-full using the OS trust store".to_owned(),
+        }];
+
+        let json = format_doctor_json(&alias, &checks, Duration::from_millis(99)).unwrap();
+        assert!(!has_ansi(&json));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["alias"], "app");
+        assert_eq!(parsed["passed"], true);
+        assert_eq!(parsed["duration_ms"], 99);
+        assert_eq!(parsed["checks"][0]["passed"], true);
+        assert_eq!(
+            parsed["checks"][0]["message"],
+            "TLS verify-full using the OS trust store"
+        );
+    }
+
+    #[test]
+    fn gc_json_output_reports_dropped_and_errors_cleanly() {
+        let outcomes = vec![GcDatabaseOutcome {
+            alias: "app".to_owned(),
+            dropped: vec!["dbvalet_abcdefghijklmnop".to_owned()],
+            already_gone: vec![],
+            errors: vec![],
+        }];
+        let json = format_gc_json(&outcomes, true, None).unwrap();
+        assert!(!has_ansi(&json));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["databases"][0]["alias"], "app");
+        assert_eq!(
+            parsed["databases"][0]["dropped"][0],
+            "dbvalet_abcdefghijklmnop"
+        );
+    }
+}

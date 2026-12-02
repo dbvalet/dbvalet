@@ -352,3 +352,81 @@ fn gc_with_an_empty_ledger_and_no_dbvalet_toml_has_nothing_to_clean_up() {
         "nothing to clean up: no database in the ledger or in dbvalet.toml\n"
     );
 }
+
+#[test]
+fn doctor_with_color_always_renders_styled_output_and_hint() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .args(["--color", "always", "doctor", "cli-test-styled"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert!(stdout.contains('\x1b'), "expected ANSI escapes: {stdout}");
+    assert!(stdout.contains("dbvalet doctor"), "stdout: {stdout}");
+    assert!(stdout.contains("✗"), "stdout: {stdout}");
+    assert!(stdout.contains("hint:"), "stdout: {stdout}");
+}
+
+#[test]
+fn doctor_with_json_emits_valid_json_without_ansi_even_with_color_always() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .args(["--color", "always", "doctor", "cli-test-json", "--json"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert!(!stdout.contains('\x1b'), "unexpected ANSI: {stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["alias"], "cli-test-json");
+    assert_eq!(parsed["passed"], false);
+    assert_eq!(parsed["checks"][0]["passed"], false);
+}
+
+#[test]
+fn gc_with_json_reports_empty_databases_cleanly() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-gc-json-empty");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["gc", "--json"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains('\x1b'), "unexpected ANSI: {stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["databases"], serde_json::json!([]));
+}
+
+#[test]
+fn gc_with_color_always_renders_styled_summary() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-gc-styled-empty");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["--color", "always", "gc"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(stdout.contains('\x1b'), "expected ANSI escapes: {stdout}");
+    assert!(stdout.contains("dbvalet gc"), "stdout: {stdout}");
+    assert!(stdout.contains("clean"), "stdout: {stdout}");
+}
