@@ -19,6 +19,10 @@ fn each_completion_script_parses_in_its_own_shell() {
             "{shell}: {}",
             text(&generated.stderr)
         );
+        assert!(
+            text(&generated.stdout).contains("dbvalet"),
+            "{shell} printed no script"
+        );
         let script = dir.join(format!("dbvalet.{shell}"));
         std::fs::write(&script, &generated.stdout).unwrap();
 

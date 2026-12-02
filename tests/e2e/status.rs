@@ -1,5 +1,6 @@
 //! `dbvalet status` beside a live run, and after a crash, without changing what either does.
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -38,7 +39,8 @@ fn status_shows_a_live_run_as_active_and_the_run_still_ends_and_drops_its_login(
 
     let entries = status_json(&dir);
     let entry_after_status = std::fs::read_to_string(ledger_entry(&dir, "e2e-status-live", &login));
-    drop(run.stdin.take());
+    // The child's `read` ends on this line and exits 0; a closed stdin would make it exit 1.
+    run.stdin.take().unwrap().write_all(b"\n").unwrap();
     let ended = run.wait_with_output().unwrap();
 
     assert_eq!(entries.as_array().unwrap().len(), 1, "{entries}");

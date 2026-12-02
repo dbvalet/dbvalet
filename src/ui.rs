@@ -35,8 +35,8 @@ const MILLIS_PER_SECOND: u128 = 1_000;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_DAY: u64 = 86_400;
-/// Wide enough for a typical agent command, short enough to keep a row on one line.
-const COMMAND_WIDTH: usize = 48;
+/// The least a table's last column keeps when the terminal is too narrow for every column.
+const MIN_LAST_COLUMN_WIDTH: usize = 12;
 const COLUMN_GAP: &str = "  ";
 
 /// When to emit ANSI color and box-drawing styling.
@@ -677,8 +677,14 @@ pub fn format_age(started_at: &str, now: SystemTime) -> String {
     }
 }
 
-/// Formats `dbvalet log`'s run list as an aligned table for a terminal.
-pub fn format_run_table(runs: &[RunSummary], now: SystemTime, mode: StyleMode) -> String {
+/// Formats `dbvalet log`'s run list as an aligned table for a terminal `columns` wide, cutting
+/// each command short to keep its row on one line.
+pub fn format_run_table(
+    runs: &[RunSummary],
+    now: SystemTime,
+    columns: usize,
+    mode: StyleMode,
+) -> String {
     let rows: Vec<Vec<Cell>> = runs
         .iter()
         .map(|run| {
@@ -693,16 +699,14 @@ pub fn format_run_table(runs: &[RunSummary], now: SystemTime, mode: StyleMode) -
                         .unwrap_or_default(),
                     Style::new(),
                 ),
-                Cell::new(
-                    console::truncate_str(&run.command, COMMAND_WIDTH, "…").into_owned(),
-                    MUTED,
-                ),
+                Cell::new(run.command.clone(), MUTED),
             ]
         })
         .collect();
     format_table(
         &["AGE", "RUN ID", "DB", "ROLE", "QUERIES", "COMMAND"],
         &rows,
+        Some(columns),
         mode,
     )
 }
@@ -757,6 +761,7 @@ pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) 
     let mut out = format_table(
         &["STATE", "DB", "LOGIN", "ROLE", "PROXY", "PID", "AGE"],
         &rows,
+        None,
         mode,
     );
     let orphans = entries
@@ -797,8 +802,14 @@ impl Cell {
     }
 }
 
-/// Lines up `rows` under `headings`, each column as wide as its widest cell.
-fn format_table(headings: &[&str], rows: &[Vec<Cell>], mode: StyleMode) -> String {
+/// Lines up `rows` under `headings`, each column as wide as its widest cell. With
+/// `max_width`, the last column is cut short with `…` so each row fits.
+fn format_table(
+    headings: &[&str],
+    rows: &[Vec<Cell>],
+    max_width: Option<usize>,
+    mode: StyleMode,
+) -> String {
     let heading_row: Vec<Cell> = headings
         .iter()
         .map(|heading| Cell::new((*heading).to_owned(), MUTED))
@@ -812,22 +823,30 @@ fn format_table(headings: &[&str], rows: &[Vec<Cell>], mode: StyleMode) -> Strin
                 .unwrap_or(0)
         })
         .collect();
+    let last = headings.len() - 1;
+    let before_last: usize = widths[..last].iter().sum::<usize>() + COLUMN_GAP.len() * last;
+    let last_width = max_width.map_or(usize::MAX, |max| {
+        max.saturating_sub(before_last).max(MIN_LAST_COLUMN_WIDTH)
+    });
     let mut out = String::new();
     for row in std::iter::once(&heading_row).chain(rows) {
         for (column, cell) in row.iter().enumerate() {
             if column > 0 {
                 out.push_str(COLUMN_GAP);
             }
+            let text = if column == last {
+                console::truncate_str(&cell.text, last_width, "…")
+            } else {
+                console::pad_str(&cell.text, widths[column], console::Alignment::Left, None)
+            };
             let style = cell.style;
             match mode {
                 // An empty cell stays unstyled, so a row's trailing blanks can be trimmed.
                 StyleMode::Styled if !cell.text.is_empty() => {
-                    let _ = write!(out, "{style}{}{style:#}", cell.text);
+                    let _ = write!(out, "{style}{text}{style:#}");
                 }
-                StyleMode::Styled | StyleMode::Plain => out.push_str(&cell.text),
+                StyleMode::Styled | StyleMode::Plain => out.push_str(&text),
             }
-            let padding = widths[column] - console::measure_text_width(&cell.text);
-            out.extend(std::iter::repeat_n(' ', padding));
         }
         out.truncate(out.trim_end_matches(' ').len());
         out.push('\n');
@@ -1175,7 +1194,7 @@ mod tests {
         ];
 
         assert_eq!(
-            format_run_table(&runs, now(), StyleMode::Plain),
+            format_run_table(&runs, now(), 80, StyleMode::Plain),
             "AGE     RUN ID            DB   ROLE    QUERIES  COMMAND\n\
              4m ago  bbbbbbbbbbbbbbbb  app  writer  12       psql -c 'select 1'\n\
              2d ago  aaaaaaaaaaaaaaaa  app  reader           psql -c 'select 1'\n"
@@ -1183,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_command_is_cut_to_the_column_width_with_an_ellipsis() {
+    fn a_long_command_is_cut_with_an_ellipsis_to_fit_an_80_column_terminal() {
         let mut long = run(
             "aaaaaaaaaaaaaaaa",
             "2026-11-26T10:15:18Z",
@@ -1192,12 +1211,12 @@ mod tests {
         );
         long.command = format!("psql -c '{}'", "x".repeat(80));
 
-        let table = format_run_table(&[long], now(), StyleMode::Plain);
+        let table = format_run_table(&[long], now(), 80, StyleMode::Plain);
         let row = table.lines().nth(1).unwrap();
 
-        assert!(
-            row.ends_with(&format!("psql -c '{}…", "x".repeat(COMMAND_WIDTH - 10))),
-            "{row}"
+        assert_eq!(
+            row,
+            "12s ago  aaaaaaaaaaaaaaaa  app  reader  1        psql -c 'xxxxxxxxxxxxxxxxxxxxx…"
         );
     }
 
@@ -1210,7 +1229,7 @@ mod tests {
             Some(1),
         );
 
-        let table = format_run_table(std::slice::from_ref(&pasted), now(), StyleMode::Styled);
+        let table = format_run_table(std::slice::from_ref(&pasted), now(), 80, StyleMode::Styled);
         let json = format_json(&[pasted]).unwrap();
 
         assert!(!table.contains("pw-role-table-62"), "{table}");
@@ -1231,6 +1250,7 @@ mod tests {
                 Some(1),
             )],
             now(),
+            80,
             StyleMode::Styled,
         );
 
@@ -1372,7 +1392,10 @@ mod tests {
             shown.contains(&format!("{AMBER}writer{AMBER:#}")),
             "{shown:?}"
         );
-        assert!(shown.contains(&format!("{BOLD}owner{BOLD:#}")), "{shown:?}");
+        assert!(
+            shown.contains(&format!("{BOLD}owner {BOLD:#}")),
+            "{shown:?}"
+        );
     }
 
     #[test]

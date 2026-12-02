@@ -405,48 +405,58 @@ fn show_log(
     stdout_mode: StyleMode,
 ) -> Result<ExitCode, CliError> {
     let mut stdout = io::stdout().lock();
-    let run_id = if last {
-        let Some(newest) = runlog::newest_run_id()? else {
-            let none: &[u8] = if json {
-                b"null\n"
-            } else {
-                b"No runs logged yet.\n"
-            };
-            write_stdout(&mut stdout, none)?;
-            return Ok(ExitCode::SUCCESS);
-        };
-        Some(newest)
-    } else {
-        run_id
-    };
-    match (run_id, json) {
-        (None, true) => {
-            write_stdout(&mut stdout, ui::format_json(&runlog::list()?)?.as_bytes())?;
-        }
-        (Some(run_id), true) => {
+    match (run_id, last, json) {
+        (_, true, true) => match runlog::read_newest()? {
+            Some(run) => write_stdout(&mut stdout, ui::format_json(&run)?.as_bytes())?,
+            None => write_stdout(&mut stdout, b"null\n")?,
+        },
+        (_, true, false) => match runlog::copy_newest_to(&mut stdout) {
+            Ok(true) => {}
+            Ok(false) => write_stdout(&mut stdout, b"No runs logged yet.\n")?,
+            Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(err) => return Err(err.into()),
+        },
+        (Some(run_id), false, true) => {
             write_stdout(
                 &mut stdout,
                 ui::format_json(&runlog::read(&run_id)?)?.as_bytes(),
             )?;
         }
-        (None, false) => {
-            let runs = runlog::list()?;
-            if runs.is_empty() {
-                write_stdout(&mut stdout, b"No runs logged yet.\n")?;
-            } else if stdout.is_terminal() {
-                let table = ui::format_run_table(&runs, SystemTime::now(), stdout_mode);
-                write_stdout(&mut stdout, table.as_bytes())?;
-            } else {
-                for summary in &runs {
-                    write_stdout(&mut stdout, format!("{summary}\n").as_bytes())?;
-                }
-            }
-        }
-        (Some(run_id), false) => match runlog::copy_to(&run_id, &mut stdout) {
+        (Some(run_id), false, false) => match runlog::copy_to(&run_id, &mut stdout) {
             Ok(()) => {}
             Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
             Err(err) => return Err(err.into()),
         },
+        (None, false, true) => {
+            write_stdout(
+                &mut stdout,
+                ui::format_json(&runlog::list_counted()?)?.as_bytes(),
+            )?;
+        }
+        (None, false, false) if stdout.is_terminal() => {
+            let runs = runlog::list_counted()?;
+            if runs.is_empty() {
+                write_stdout(&mut stdout, b"No runs logged yet.\n")?;
+            } else {
+                let (_, columns) = console::Term::stdout().size();
+                let table = ui::format_run_table(
+                    &runs,
+                    SystemTime::now(),
+                    usize::from(columns),
+                    stdout_mode,
+                );
+                write_stdout(&mut stdout, table.as_bytes())?;
+            }
+        }
+        (None, false, false) => {
+            let runs = runlog::list()?;
+            if runs.is_empty() {
+                write_stdout(&mut stdout, b"No runs logged yet.\n")?;
+            }
+            for summary in &runs {
+                write_stdout(&mut stdout, format!("{summary}\n").as_bytes())?;
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

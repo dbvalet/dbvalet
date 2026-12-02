@@ -889,13 +889,6 @@ fn the_database_picker_is_coloured_unless_color_is_never() {
 
 #[test]
 fn completions_for_bash_zsh_and_fish_name_every_subcommand() {
-    use clap::CommandFactory;
-
-    let subcommands: Vec<String> = dbvalet::cli::Cli::command()
-        .get_subcommands()
-        .map(|subcommand| subcommand.get_name().to_owned())
-        .collect();
-    assert!(subcommands.contains(&"completions".to_owned()));
     for shell in ["bash", "zsh", "fish"] {
         let output = Command::new(DBVALET)
             .env(TEST_KEYCHAIN_VAR, "1")
@@ -905,11 +898,17 @@ fn completions_for_bash_zsh_and_fish_name_every_subcommand() {
 
         let script = String::from_utf8(output.stdout).unwrap();
         assert!(output.status.success(), "{shell}: {:?}", output.stderr);
-        for subcommand in &subcommands {
-            assert!(
-                script.contains(subcommand.as_str()),
-                "{shell} lacks {subcommand}"
-            );
+        for subcommand in [
+            "login",
+            "doctor",
+            "init",
+            "run",
+            "log",
+            "gc",
+            "status",
+            "completions",
+        ] {
+            assert!(script.contains(subcommand), "{shell} lacks {subcommand}");
         }
     }
 }
@@ -1060,6 +1059,23 @@ fn log_json_for_one_run_and_for_the_last_run_holds_its_statements() {
     );
     assert_eq!(last["run_id"], "cccccccccccccccc");
     assert_eq!(last["statements"][1]["kind"], "parse");
+}
+
+#[test]
+fn log_with_something_pasted_in_place_of_a_run_id_fails_without_repeating_it() {
+    let state = state_with_two_runs("cli-test-log-pasted-id");
+
+    for args in [
+        &["postgresql://admin:pw-pasted-log-58@db/app"][..],
+        &["--json", "postgresql://admin:pw-pasted-log-58@db/app"],
+    ] {
+        let output = log_piped(&state, args);
+
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("that isn't a run ID"), "{stderr}");
+        assert!(!stderr.contains("pw-pasted-log-58"), "{stderr}");
+    }
 }
 
 #[test]

@@ -39,7 +39,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -240,6 +240,9 @@ pub enum RunLogError {
     WriteOutput(#[source] io::Error),
     #[error("no run log found for `{run_id}`")]
     NotFound { run_id: String },
+    /// Leaves out what was given, since that may be anything pasted in its place.
+    #[error("that isn't a run ID: `dbvalet log` lists them")]
+    InvalidRunId,
 }
 
 #[derive(Clone)]
@@ -271,14 +274,15 @@ pub fn create(
     create_in(&dir, run_id, started_at, secrets)
 }
 
+/// Recent runs from their headers alone, so without a statement count.
 pub fn list() -> Result<Vec<RunSummary>, RunLogError> {
     let dir = default_runs_dir()?;
-    list_in(&dir)
+    list_in(&dir, false)
 }
 
-/// The newest run's ID, or `None` when no run is logged.
-pub fn newest_run_id() -> Result<Option<String>, RunLogError> {
-    newest_run_id_in(&default_runs_dir()?)
+/// Recent runs, each with the number of statements its log holds.
+pub fn list_counted() -> Result<Vec<RunSummary>, RunLogError> {
+    list_in(&default_runs_dir()?, true)
 }
 
 /// The summary of the run `run_id`, or `None` when it has no log.
@@ -289,6 +293,17 @@ pub fn find(run_id: &str) -> Result<Option<RunSummary>, RunLogError> {
 /// Reads one run's header and statements.
 pub fn read(run_id: &str) -> Result<RunDetail, RunLogError> {
     read_in(&default_runs_dir()?, run_id)
+}
+
+/// Reads the newest run's header and statements, or `None` when no run is logged.
+pub fn read_newest() -> Result<Option<RunDetail>, RunLogError> {
+    read_newest_in(&default_runs_dir()?)
+}
+
+/// Streams the newest run's log into `writer`, with its role shown through [`role_label`].
+/// Returns false when no run is logged.
+pub fn copy_newest_to(writer: &mut impl Write) -> Result<bool, RunLogError> {
+    copy_newest_to_in(&default_runs_dir()?, writer)
 }
 
 /// Streams the run log for `run_id` into `writer`.
@@ -531,11 +546,12 @@ fn quote_command_arg(arg: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn list_in(dir: &Path) -> Result<Vec<RunSummary>, RunLogError> {
+fn list_in(dir: &Path, counted: bool) -> Result<Vec<RunSummary>, RunLogError> {
     let entries = sorted_run_files(dir)?;
     let mut summaries = Vec::new();
     for (file_name, run_id, path) in entries.into_iter().take(MAX_RECENT_RUNS) {
-        match read_run(&path, &run_id, None) {
+        let body = if counted { Body::Count } else { Body::Skip };
+        match File::open(&path).and_then(|file| read_run(file, &run_id, body)) {
             Ok(summary) => summaries.push(summary),
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(source) => {
@@ -549,18 +565,11 @@ fn list_in(dir: &Path) -> Result<Vec<RunSummary>, RunLogError> {
     Ok(summaries)
 }
 
-fn newest_run_id_in(dir: &Path) -> Result<Option<String>, RunLogError> {
-    Ok(sorted_run_files(dir)?
-        .into_iter()
-        .next()
-        .map(|(_, run_id, _)| run_id))
-}
-
 fn find_in(dir: &Path, run_id: &str) -> Result<Option<RunSummary>, RunLogError> {
     let Some(path) = run_file(dir, run_id)? else {
         return Ok(None);
     };
-    match read_run(&path, run_id, None) {
+    match File::open(&path).and_then(|file| read_run(file, run_id, Body::Count)) {
         Ok(summary) => Ok(Some(summary)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(RunLogError::ReadFile { path, source }),
@@ -569,13 +578,45 @@ fn find_in(dir: &Path, run_id: &str) -> Result<Option<RunSummary>, RunLogError> 
 
 fn read_in(dir: &Path, requested_run_id: &str) -> Result<RunDetail, RunLogError> {
     let path = existing_run_file(dir, requested_run_id)?;
+    let file = File::open(&path).map_err(|source| RunLogError::ReadFile {
+        path: path.clone(),
+        source,
+    })?;
+    read_detail(file, &path, requested_run_id)
+}
+
+fn read_newest_in(dir: &Path) -> Result<Option<RunDetail>, RunLogError> {
+    let Some((run_id, path, file)) = open_newest(dir)? else {
+        return Ok(None);
+    };
+    read_detail(file, &path, &run_id).map(Some)
+}
+
+fn read_detail(file: File, path: &Path, run_id: &str) -> Result<RunDetail, RunLogError> {
     let mut statements = Vec::new();
-    let summary = read_run(&path, requested_run_id, Some(&mut statements))
-        .map_err(|source| RunLogError::ReadFile { path, source })?;
+    let summary = read_run(file, run_id, Body::Collect(&mut statements)).map_err(|source| {
+        RunLogError::ReadFile {
+            path: path.to_owned(),
+            source,
+        }
+    })?;
     Ok(RunDetail {
         summary,
         statements,
     })
+}
+
+/// Opens the newest run's log from one listing of `dir`, passing over any log removed after
+/// the listing, so a run pruned meanwhile never hides the one before it.
+fn open_newest(dir: &Path) -> Result<Option<(String, PathBuf, File)>, RunLogError> {
+    for (_, run_id, path) in sorted_run_files(dir)? {
+        match File::open(&path) {
+            Ok(file) => return Ok(Some((run_id, path, file))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(RunLogError::ReadFile { path, source }),
+        }
+    }
+    Ok(None)
 }
 
 /// The log file of `requested_run_id`, given with or without the login prefix.
@@ -593,6 +634,12 @@ fn run_file(dir: &Path, requested_run_id: &str) -> Result<Option<PathBuf>, RunLo
 }
 
 fn existing_run_file(dir: &Path, requested_run_id: &str) -> Result<PathBuf, RunLogError> {
+    let normalized = requested_run_id
+        .strip_prefix(crate::LOGIN_PREFIX)
+        .unwrap_or(requested_run_id);
+    if !is_run_id(normalized) {
+        return Err(RunLogError::InvalidRunId);
+    }
     run_file(dir, requested_run_id)?.ok_or_else(|| RunLogError::NotFound {
         run_id: requested_run_id.to_owned(),
     })
@@ -604,19 +651,71 @@ fn copy_to_in(
     writer: &mut impl Write,
 ) -> Result<(), RunLogError> {
     let path = existing_run_file(dir, requested_run_id)?;
-    let mut file = File::open(&path).map_err(|source| RunLogError::ReadFile {
+    let file = File::open(&path).map_err(|source| RunLogError::ReadFile {
         path: path.clone(),
         source,
     })?;
+    stream_terminal_safe(file, &path, writer)
+}
+
+fn copy_newest_to_in(dir: &Path, writer: &mut impl Write) -> Result<bool, RunLogError> {
+    let Some((_, path, file)) = open_newest(dir)? else {
+        return Ok(false);
+    };
+    let mut reader = BufReader::new(file);
+    let read_failed = |source| RunLogError::ReadFile {
+        path: path.clone(),
+        source,
+    };
+    let header = header_with_role_label(&mut reader).map_err(read_failed)?;
+    stream_terminal_safe(io::Cursor::new(header).chain(reader), &path, writer)?;
+    Ok(true)
+}
+
+/// The header's raw bytes, with its role line put through [`role_label`] where that changes
+/// it: a log written before roles were redacted may hold a pasted password there.
+fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut header = Vec::new();
+    let mut line = Vec::new();
+    for _ in 0..MAX_HEADER_LINES {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let end_of_header = line == b"\n" || line == b"\r\n";
+        if let Some(role) = line
+            .strip_prefix(b"role: ")
+            .and_then(|role| role.strip_suffix(b"\n"))
+        {
+            let role = String::from_utf8_lossy(role);
+            let labelled = role_label(&role);
+            if labelled != role {
+                line = format!("role: {labelled}\n").into_bytes();
+            }
+        }
+        header.extend_from_slice(&line);
+        if end_of_header {
+            break;
+        }
+    }
+    Ok(header)
+}
+
+/// Copies `reader` to `writer` with terminal controls and invalid UTF-8 escaped.
+fn stream_terminal_safe(
+    mut reader: impl io::Read,
+    path: &Path,
+    writer: &mut impl Write,
+) -> Result<(), RunLogError> {
     let mut buf = [0u8; 8 * 1024];
     let mut pending = 0usize;
     loop {
-        let n = io::Read::read(&mut file, &mut buf[pending..]).map_err(|source| {
-            RunLogError::ReadFile {
-                path: path.clone(),
+        let n = reader
+            .read(&mut buf[pending..])
+            .map_err(|source| RunLogError::ReadFile {
+                path: path.to_owned(),
                 source,
-            }
-        })?;
+            })?;
         if n == 0 {
             if pending > 0 {
                 write_escaped_invalid_bytes(&buf[..pending], writer)
@@ -729,14 +828,20 @@ fn is_valid_timestamp_prefix(prefix: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'.' | b'Z'))
 }
 
-/// Reads a run's header and counts its statements, collecting them into `statements` when given.
-fn read_run(
-    path: &Path,
-    fallback_run_id: &str,
-    mut statements: Option<&mut Vec<LoggedStatement>>,
-) -> io::Result<RunSummary> {
-    let file = File::open(path)?;
-    let mut lines = BufReader::new(file).split(b'\n');
+/// How much of a run log's body [`read_run`] reads.
+enum Body<'a> {
+    /// The header alone, as the plain `dbvalet log` list needs.
+    Skip,
+    /// The statements are counted. A body that can't be read leaves the count unknown.
+    Count,
+    /// The statements are collected. A body that can't be read is an error.
+    Collect(&'a mut Vec<LoggedStatement>),
+}
+
+/// Reads a run's header, and as much of its body as `body` asks for.
+fn read_run(file: File, fallback_run_id: &str, body: Body<'_>) -> io::Result<RunSummary> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
     let mut run_id = fallback_run_id.to_owned();
     let mut started_at = String::new();
     let mut database = String::new();
@@ -747,15 +852,20 @@ fn read_run(
     let mut sql_logged = true;
     let mut header_complete = false;
 
-    for line in lines.by_ref().take(MAX_HEADER_LINES) {
+    for _ in 0..MAX_HEADER_LINES {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
         // A header a crash cut short, even mid-character, still lists.
-        let line = String::from_utf8_lossy(&line?).into_owned();
-        let line = line.strip_suffix('\r').unwrap_or(&line);
-        if line.is_empty() {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if text.is_empty() {
             header_complete = true;
             break;
         }
-        if let Some((key, value)) = line.split_once(": ") {
+        if let Some((key, value)) = text.split_once(": ") {
             match key {
                 "run_id" => run_id = sanitize_single_line(value),
                 "started_at" => started_at = sanitize_single_line(value),
@@ -770,19 +880,12 @@ fn read_run(
         }
     }
 
-    let mut queries = 0;
-    if header_complete && sql_logged {
-        for line in lines {
-            let Some(statement) = parse_statement(&String::from_utf8_lossy(&line?)) else {
-                continue;
-            };
-            queries += 1;
-            if let Some(statements) = statements.as_deref_mut() {
-                statements.push(statement);
-            }
-        }
-    }
-
+    let queries = match body {
+        _ if !header_complete || !sql_logged => None,
+        Body::Skip => None,
+        Body::Count => read_statements(&mut reader, None).ok(),
+        Body::Collect(statements) => Some(read_statements(&mut reader, Some(statements))?),
+    };
     Ok(RunSummary {
         run_id,
         started_at,
@@ -791,20 +894,48 @@ fn read_run(
         command,
         pid,
         proxy_port,
-        queries: (header_complete && sql_logged).then_some(queries),
+        queries,
     })
+}
+
+/// Counts the statement lines left in `reader`, collecting them into `statements` when given.
+fn read_statements(
+    reader: &mut impl BufRead,
+    mut statements: Option<&mut Vec<LoggedStatement>>,
+) -> io::Result<u64> {
+    let mut line = Vec::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(count);
+        }
+        // A last line without its newline is a write a crash cut short, which its run never
+        // counted either.
+        let Some(complete) = line.strip_suffix(b"\n") else {
+            return Ok(count);
+        };
+        let Some(statement) = parse_statement(&String::from_utf8_lossy(complete)) else {
+            continue;
+        };
+        count += 1;
+        if let Some(statements) = statements.as_deref_mut() {
+            statements.push(statement);
+        }
+    }
 }
 
 /// Reads a `<timestamp> [Q|P] <sql>` line, as [`RunLog::statement`] writes it.
 fn parse_statement(line: &str) -> Option<LoggedStatement> {
     let (at, rest) = line.split_once(' ')?;
+    parse_started_at(at)?;
     let (kind, sql) = if let Some(sql) = rest.strip_prefix("[Q] ") {
         ("query", sql)
     } else {
         ("parse", rest.strip_prefix("[P] ")?)
     };
     Some(LoggedStatement {
-        at: sanitize_single_line(at),
+        at: at.to_owned(),
         kind,
         sql: sanitize_single_line(sql),
     })
@@ -953,7 +1084,9 @@ pub fn parse_started_at(text: &str) -> Option<SystemTime> {
     let days = days_from_civil(year, month, day);
     let secs =
         days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second;
-    Some(UNIX_EPOCH + Duration::from_secs(secs))
+    let time = UNIX_EPOCH + Duration::from_secs(secs);
+    // A day past its month's end, such as 31 February, rolls over and so reads back changed.
+    (format_utc_rfc3339(time) == text).then_some(time)
 }
 
 /// Days since 1970-01-01 for a date from 1970 on: the inverse of [`utc_date_time`]'s
@@ -1231,7 +1364,7 @@ mod tests {
         fs::write(dir.join(".DS_Store"), b"junk").unwrap();
         fs::write(dir.join("notes.txt"), b"not a run log").unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].run_id, "bbbbbbbbbbbbbbbb");
         assert_eq!(summaries[1].run_id, "aaaaaaaaaaaaaaaa");
@@ -1248,7 +1381,7 @@ mod tests {
         ));
         assert!(matches!(
             read_to_string(&dir, "../Cargo.toml"),
-            Err(RunLogError::NotFound { .. })
+            Err(RunLogError::InvalidRunId)
         ));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1381,7 +1514,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(summaries.len(), 1);
         assert!(!summaries[0].command.contains('\u{202e}'));
         assert!(!summaries[0].command.contains('\u{2028}'));
@@ -1411,7 +1544,7 @@ mod tests {
             content.contains("sql_log: enabled\npid: 4242\nproxy_port: 54321\ncommand: psql\n"),
             "{content}"
         );
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(summaries[0].pid, Some(4242));
         assert_eq!(summaries[0].proxy_port, Some(54321));
         let _ = fs::remove_dir_all(&dir);
@@ -1428,7 +1561,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(
             summaries,
             vec![RunSummary {
@@ -1457,7 +1590,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(
             summaries,
             vec![RunSummary {
@@ -1534,7 +1667,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].run_id, "bbbbbbbbbbbbbbbb");
         assert_eq!(summaries[0].command, "psql -c '\u{fffd}");
@@ -1582,7 +1715,7 @@ mod tests {
         log.statement(StatementKind::Parse, ObservedSql::Truncated);
         log.statement(StatementKind::Query, ObservedSql::Omitted("invalid UTF-8"));
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
 
         assert_eq!(summaries[0].queries, Some(3));
         let _ = fs::remove_dir_all(&dir);
@@ -1594,7 +1727,7 @@ mod tests {
         let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], false);
         let _log = open_in(&dir, &header, sample_secrets()).unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
 
         assert_eq!(summaries[0].queries, None);
         let _ = fs::remove_dir_all(&dir);
@@ -1610,7 +1743,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
 
         assert_eq!(summaries[0].queries, None);
         let _ = fs::remove_dir_all(&dir);
@@ -1626,7 +1759,7 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = list_in(&dir).unwrap();
+        let summaries = list_in(&dir, true).unwrap();
 
         assert_eq!(summaries[0].queries, Some(1));
         let _ = fs::remove_dir_all(&dir);
@@ -1640,10 +1773,8 @@ mod tests {
         let _newer = open_in(&dir, &newer, sample_secrets()).unwrap();
         let _older = open_in(&dir, &older, sample_secrets()).unwrap();
 
-        assert_eq!(
-            newest_run_id_in(&dir).unwrap(),
-            Some("bbbbbbbbbbbbbbbb".to_owned())
-        );
+        let newest = read_newest_in(&dir).unwrap().unwrap();
+        assert_eq!(newest.summary.run_id, "bbbbbbbbbbbbbbbb");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1651,7 +1782,8 @@ mod tests {
     fn with_no_runs_there_is_no_newest_run() {
         let dir = temp_runs_dir("newest-none");
 
-        assert_eq!(newest_run_id_in(&dir).unwrap(), None);
+        assert_eq!(read_newest_in(&dir).unwrap(), None);
+        assert!(!copy_newest_to_in(&dir, &mut Vec::new()).unwrap());
     }
 
     #[test]
@@ -1704,7 +1836,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_line_that_isnt_a_statement_is_neither_counted_nor_returned() {
+    fn a_body_line_that_isnt_a_whole_statement_is_neither_counted_nor_returned() {
         let dir = temp_runs_dir("read-garbage");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -1715,8 +1847,10 @@ mod tests {
              \n\
              2026-11-26T10:15:31Z [Q] select 1\n\
              not a statement\n\
+             invalid [Q] select 2\n\
              2026-11-26T10:15:32Z [X] select 2\n\
-             2026-11-26T10:15:33Z [P] select\u{202e}3\n",
+             2026-11-26T10:15:33Z [P] select\u{202e}3\n\
+             2026-11-26T10:15:34Z [Q] select 4",
         )
         .unwrap();
 
@@ -1731,14 +1865,19 @@ mod tests {
 
     #[test]
     fn a_started_at_timestamp_reads_back_as_the_time_it_was_written_from() {
-        for secs in [0, 1_709_251_199, 1_795_688_130, 4_102_444_800] {
-            let time = UNIX_EPOCH + Duration::from_secs(secs);
-            assert_eq!(
-                parse_started_at(&format_utc_rfc3339(time)),
-                Some(time),
-                "{secs}"
-            );
-        }
+        assert_eq!(parse_started_at("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+        assert_eq!(
+            parse_started_at("2024-02-29T23:59:59Z"),
+            Some(UNIX_EPOCH + Duration::from_secs(1_709_251_199))
+        );
+        assert_eq!(
+            parse_started_at("2026-11-26T10:15:30Z"),
+            Some(UNIX_EPOCH + Duration::from_secs(1_795_688_130))
+        );
+        assert_eq!(
+            parse_started_at("2100-01-01T00:00:00Z"),
+            Some(UNIX_EPOCH + Duration::from_secs(4_102_444_800))
+        );
     }
 
     #[test]
@@ -1755,9 +1894,88 @@ mod tests {
             "+026-11-26T10:15:30Z",
             "1969-12-31T23:59:59Z",
             "2026-11-26T10:15:30Z ",
+            "2026-02-31T15:08:37Z",
+            "2025-02-29T00:00:00Z",
             "２026-11-26T10:15:30Z",
         ] {
             assert_eq!(parse_started_at(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_plain_list_reads_only_headers_so_it_has_no_statement_count() {
+        let dir = temp_runs_dir("list-uncounted");
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        let log = open_in(&dir, &header, sample_secrets()).unwrap();
+        log.statement(StatementKind::Query, ObservedSql::Text("select 1"));
+
+        let summaries = list_in(&dir, false).unwrap();
+
+        assert_eq!(summaries[0].queries, None);
+        assert_eq!(summaries[0].pid, Some(4242));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_log_shows_a_pasted_password_in_a_v0_1_0_role_redacted() {
+        let dir = temp_runs_dir("newest-legacy-role");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             started_at: 2026-12-02T15:08:37Z\n\
+             database: app\n\
+             role: postgresql://admin:pw-legacy-role-93@db/app\n\
+             sql_log: enabled\n\
+             command: psql\n\
+             \n\
+             2026-12-02T15:08:38Z [Q] select 1\n",
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        assert!(copy_newest_to_in(&dir, &mut shown).unwrap());
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             started_at: 2026-12-02T15:08:37Z\n\
+             database: app\n\
+             role: postgresql://admin:[REDACTED]@db/app\n\
+             sql_log: enabled\n\
+             command: psql\n\
+             \n\
+             2026-12-02T15:08:38Z [Q] select 1\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_log_of_a_current_run_is_streamed_exactly_as_log_with_its_id_shows_it() {
+        let dir = temp_runs_dir("newest-unchanged");
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        let log = open_in(&dir, &header, sample_secrets()).unwrap();
+        log.statement(StatementKind::Query, ObservedSql::Text("select '\u{202e}'"));
+
+        let mut newest = Vec::new();
+        copy_newest_to_in(&dir, &mut newest).unwrap();
+
+        assert_eq!(
+            String::from_utf8(newest).unwrap(),
+            read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_id_that_isnt_one_is_refused_without_repeating_it() {
+        let dir = temp_runs_dir("invalid-id");
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = read_in(&dir, "postgresql://admin:pw-pasted-id-17@db/app").unwrap_err();
+
+        assert!(matches!(err, RunLogError::InvalidRunId), "{err:?}");
+        assert!(!err.to_string().contains("pw-pasted-id-17"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
