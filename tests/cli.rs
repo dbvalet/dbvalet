@@ -661,3 +661,114 @@ fn clicolor_force_does_not_inject_ansi_into_piped_auto_output() {
         "parse error leaked ANSI: {bad_stderr:?}"
     );
 }
+
+/// Runs `dbvalet run` on a terminal in `dir`, types `keys` once the database picker shows,
+/// and returns the exit status and everything the terminal showed.
+fn answer_database_picker(
+    dir: &std::path::Path,
+    keys: &[u8],
+) -> (std::process::ExitStatus, String) {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const PICKER_SHOWN_WITHIN: Duration = Duration::from_secs(10);
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let slave_stdout = pty.slave.try_clone().unwrap();
+    let slave_stderr = pty.slave.try_clone().unwrap();
+    let mut cmd = Command::new(DBVALET);
+    cmd.env(TEST_KEYCHAIN_VAR, "1")
+        .env("TERM", "xterm-256color")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .current_dir(dir)
+        .args(["run", "--", "sh", "-c", "echo child-ran"])
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::from(slave_stdout))
+        .stderr(Stdio::from(slave_stderr));
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+
+    let mut master = std::fs::File::from(pty.master);
+    let mut reader = master.try_clone().unwrap();
+    let (chunks, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if chunks.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("Which database?") {
+        let chunk = received
+            .recv_timeout(PICKER_SHOWN_WITHIN)
+            .unwrap_or_else(|_| panic!("no picker: {}", String::from_utf8_lossy(&shown)));
+        shown.extend(chunk);
+    }
+    // The picker draws before it switches the terminal to raw mode, and a Ctrl-C typed in
+    // between becomes a signal for a process group the child isn't in, so it would be lost.
+    let raw_by = std::time::Instant::now() + PICKER_SHOWN_WITHIN;
+    while nix::sys::termios::tcgetattr(&master)
+        .unwrap()
+        .local_flags
+        .contains(nix::sys::termios::LocalFlags::ICANON)
+    {
+        assert!(
+            std::time::Instant::now() < raw_by,
+            "the picker never read a key"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    master.write_all(keys).unwrap();
+    let status = child.wait().unwrap();
+    shown.extend(received.iter().flatten());
+    (status, String::from_utf8_lossy(&shown).into_owned())
+}
+
+fn two_database_project(name: &str) -> std::path::PathBuf {
+    project(
+        name,
+        "[databases.cli-test-app.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n\
+         [databases.cli-test-analytics.roles]\n\
+         reader = { member_of = \"dbvalet_reader\", read_only = true }\n",
+    )
+}
+
+#[test]
+fn escape_at_the_database_picker_exits_non_zero_before_the_keychain() {
+    let dir = two_database_project("cli-test-picker-escape");
+
+    let (status, shown) = answer_database_picker(&dir, b"\x1b");
+
+    assert_eq!(status.code(), Some(1), "terminal: {shown:?}");
+    assert!(shown.contains("no database chosen"), "terminal: {shown:?}");
+    assert!(!shown.contains("admin login"), "terminal: {shown:?}");
+    assert!(!shown.contains("child-ran"), "terminal: {shown:?}");
+}
+
+#[test]
+fn ctrl_c_at_the_database_picker_exits_non_zero_before_the_keychain() {
+    let dir = two_database_project("cli-test-picker-ctrl-c");
+
+    let (status, shown) = answer_database_picker(&dir, b"\x03");
+
+    assert!(!status.success(), "terminal: {shown:?}");
+    assert!(!shown.contains("admin login"), "terminal: {shown:?}");
+    assert!(!shown.contains("child-ran"), "terminal: {shown:?}");
+}
+
+#[test]
+fn enter_at_the_database_picker_runs_with_the_highlighted_database() {
+    let dir = two_database_project("cli-test-picker-enter");
+
+    let (status, shown) = answer_database_picker(&dir, b"\r");
+
+    assert_eq!(status.code(), Some(1), "terminal: {shown:?}");
+    assert!(
+        shown.contains("no admin login is stored for `cli-test-analytics`"),
+        "terminal: {shown:?}"
+    );
+    assert!(!shown.contains("child-ran"), "terminal: {shown:?}");
+}

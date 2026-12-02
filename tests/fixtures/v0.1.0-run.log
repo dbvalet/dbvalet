@@ -1,0 +1,10 @@
+run_id: rmkbybgm3i4tlpln
+started_at: 2026-12-02T15:08:37Z
+database: baseline
+role: reader
+valid_until: 2026-12-02T15:23:37.875308Z
+max_ttl: 480m
+sql_log: enabled
+command: psql -AtX -c 'SELECT 1'
+
+2026-12-02T15:08:38Z [Q] SELECT 1

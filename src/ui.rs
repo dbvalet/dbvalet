@@ -583,6 +583,87 @@ pub fn format_gc_json(
     Ok(json)
 }
 
+/// What `dbvalet run`'s start frame shows. Nothing here is secret.
+pub struct RunFrame<'a> {
+    pub alias: &'a DatabaseAlias,
+    pub role: &'a str,
+    pub read_only: bool,
+    pub port: u16,
+    /// How far ahead the login's `VALID UNTIL` is kept.
+    pub ttl: Duration,
+    pub max_ttl: Duration,
+}
+
+/// Formats `dbvalet run`'s one-line start frame for stderr.
+pub fn format_run_start(frame: &RunFrame<'_>, mode: StyleMode) -> String {
+    let RunFrame {
+        alias,
+        role,
+        read_only,
+        port,
+        ttl,
+        max_ttl,
+    } = frame;
+    let access = if *read_only {
+        "read-only"
+    } else {
+        "read-write"
+    };
+    let ttl = format_ttl(*ttl);
+    let max_ttl = format_ttl(*max_ttl);
+    match mode {
+        StyleMode::Plain => format!(
+            "╭ dbvalet  {alias} · {role} ({access}) · 127.0.0.1:{port} · ttl {ttl} (max {max_ttl})\n"
+        ),
+        StyleMode::Styled => {
+            let role_style = if *read_only { EMERALD } else { AMBER };
+            format!(
+                "{MUTED}╭{MUTED:#} {BOLD}dbvalet{BOLD:#}  {BOLD}{alias}{BOLD:#} {MUTED}·{MUTED:#} \
+                 {role_style}{role} ({access}){role_style:#} {MUTED}· 127.0.0.1:{port} · \
+                 ttl {ttl} (max {max_ttl}){MUTED:#}\n"
+            )
+        }
+    }
+}
+
+/// Formats `dbvalet run`'s one-line receipt, printed once the login is dropped.
+/// `queries` is `None` when the run kept no SQL log.
+pub fn format_run_receipt(
+    login: &str,
+    queries: Option<u64>,
+    elapsed: Duration,
+    run_id: &str,
+    mode: StyleMode,
+) -> String {
+    let queries = match queries {
+        Some(1) => " · 1 query".to_owned(),
+        Some(count) => format!(" · {count} queries"),
+        None => String::new(),
+    };
+    let elapsed = format_duration(elapsed);
+    match mode {
+        StyleMode::Plain => {
+            format!("╰ dbvalet  dropped {login}{queries} · {elapsed}  (dbvalet log {run_id})\n")
+        }
+        StyleMode::Styled => format!(
+            "{MUTED}╰{MUTED:#} {BOLD}dbvalet{BOLD:#}  {EMERALD}dropped{EMERALD:#} {login}\
+             {MUTED}{queries} · {elapsed}  (dbvalet log {run_id}){MUTED:#}\n"
+        ),
+    }
+}
+
+/// Formats a lease length in its largest whole unit: `8h`, `15m`, or `90s`.
+fn format_ttl(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs > 0 && secs.is_multiple_of(SECONDS_PER_HOUR) {
+        format!("{}h", secs / SECONDS_PER_HOUR)
+    } else if secs > 0 && secs.is_multiple_of(SECONDS_PER_MINUTE) {
+        format!("{}m", secs / SECONDS_PER_MINUTE)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Formats an inline diagnostic error line for stderr.
 pub fn format_error(err: &dyn fmt::Display, mode: StyleMode) -> String {
     match mode {
@@ -770,6 +851,79 @@ mod tests {
         assert_eq!(
             parsed["databases"][0]["dropped"][0],
             "dbvalet_abcdefghijklmnop"
+        );
+    }
+
+    #[test]
+    fn the_plain_run_start_frame_names_the_session_without_ansi() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let frame = RunFrame {
+            alias: &alias,
+            role: "reader",
+            read_only: true,
+            port: 54321,
+            ttl: Duration::from_secs(15 * 60),
+            max_ttl: Duration::from_secs(8 * 60 * 60),
+        };
+
+        assert_eq!(
+            format_run_start(&frame, StyleMode::Plain),
+            "╭ dbvalet  app · reader (read-only) · 127.0.0.1:54321 · ttl 15m (max 8h)\n"
+        );
+    }
+
+    #[test]
+    fn the_styled_run_start_frame_marks_a_writer_in_amber() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let frame = RunFrame {
+            alias: &alias,
+            role: "writer",
+            read_only: false,
+            port: 54321,
+            ttl: Duration::from_secs(90),
+            max_ttl: Duration::from_secs(90),
+        };
+
+        let styled = format_run_start(&frame, StyleMode::Styled);
+        assert!(styled.contains(&format!("{AMBER}writer (read-write){AMBER:#}")));
+        assert!(styled.contains("ttl 90s (max 90s)"));
+    }
+
+    #[test]
+    fn the_plain_run_receipt_counts_queries_and_points_at_the_run_log() {
+        assert_eq!(
+            format_run_receipt(
+                "dbvalet_aaaaaaaaaaaaaaaa",
+                Some(3),
+                Duration::from_secs(252),
+                "aaaaaaaaaaaaaaaa",
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 3 queries · 4m 12s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
+        );
+        assert_eq!(
+            format_run_receipt(
+                "dbvalet_aaaaaaaaaaaaaaaa",
+                Some(1),
+                Duration::from_millis(1_400),
+                "aaaaaaaaaaaaaaaa",
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1 query · 1.4s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
+        );
+    }
+
+    #[test]
+    fn the_run_receipt_leaves_out_the_count_without_a_sql_log() {
+        assert_eq!(
+            format_run_receipt(
+                "dbvalet_aaaaaaaaaaaaaaaa",
+                None,
+                Duration::from_millis(1_400),
+                "aaaaaaaaaaaaaaaa",
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1.4s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
         );
     }
 

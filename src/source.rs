@@ -21,7 +21,7 @@ use crate::proxy::Proxy;
 pub mod direct;
 
 /// How far ahead of now a login's `VALID UNTIL` is set.
-const LEASE_AHEAD: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LEASE_AHEAD: Duration = Duration::from_secs(15 * 60);
 /// A push every 5 minutes keeps two pushes in hand before a 15-minute lead runs out.
 const EXPIRY_PUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Longer than any run, and short enough that no lease's clock arithmetic overflows.
