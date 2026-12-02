@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -11,9 +11,10 @@ use crate::config::RoleGrant;
 use crate::endpoint::Endpoint;
 use crate::proxy::{self, ProxyError};
 use crate::random_base32;
-use crate::runlog::{self, RunHeader, RunLogError, RunSecrets};
+use crate::runlog::{self, RunHeader, RunLog, RunLogError, RunSecrets};
 use crate::signals::{self, RunSignals, SIGNAL_WAIT_TIMEOUT, WaitOutcome};
-use crate::source::{CredentialSource, Lease, MintOutcome, SourceError};
+use crate::source::{CredentialSource, LEASE_AHEAD, Lease, MintOutcome, Released, SourceError};
+use crate::ui::{self, RunFrame, Spinner, StyleMode};
 
 const RUN_TOKEN_BYTES: usize = 20;
 const PROXY_HOST: &str = "127.0.0.1";
@@ -26,6 +27,8 @@ pub struct RunOptions<'a> {
     pub grant: &'a RoleGrant,
     pub max_ttl: Duration,
     pub sql_log: bool,
+    /// How stderr shows the start frame and closing receipt; `None` shows neither.
+    pub chrome: Option<StyleMode>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,8 +63,18 @@ pub async fn run<S: CredentialSource>(
     command: &[OsString],
 ) -> Result<WaitOutcome, RunError> {
     assert!(!command.is_empty(), "run needs a command");
-    for err in source.sweep().await?.failures {
-        let _ = writeln!(io::stderr(), "dbvalet: {err}");
+    let started = Instant::now();
+    let spin = options.chrome.is_some_and(StyleMode::is_styled);
+    let progress = format!("Connecting to `{}`…", options.database);
+    let mut spinner = Spinner::start(progress.clone(), spin);
+    let swept = source.sweep().await?;
+    if !swept.failures.is_empty() {
+        // A warning needs the line the spinner draws on.
+        spinner.finish().await;
+        for err in swept.failures {
+            let _ = writeln!(io::stderr(), "dbvalet: {err}");
+        }
+        spinner = Spinner::start(progress, spin);
     }
     // Install signal handlers before minting so SIGINT, SIGTERM or SIGHUP can't kill
     // dbvalet while CREATE ROLE is in flight and release the ledger lock early.
@@ -76,51 +89,96 @@ pub async fn run<S: CredentialSource>(
         MintOutcome::Created(lease) => lease,
         MintOutcome::Interrupted(signal) => return Ok(WaitOutcome::SignalledBeforeSpawn(signal)),
     };
+    let login = lease.login().user().to_owned();
+    let run_id = lease.run_id().to_owned();
     let finished = match signals.poll_pending().await {
-        Some(signal) => Ok(WaitOutcome::SignalledBeforeSpawn(signal)),
-        None => run_child(&mut signals, &lease, options, upstream, command).await,
+        Some(signal) => {
+            drop(spinner);
+            Ok((WaitOutcome::SignalledBeforeSpawn(signal), None))
+        }
+        None => run_child(&mut signals, &lease, options, upstream, command, spinner).await,
     };
-    if let Err(err) = lease.release().await {
+    let released = lease.release().await;
+    if let Err(err) = &released {
         let _ = writeln!(io::stderr(), "dbvalet: {err}");
     }
-    finished
+    // Only a drop this release made, after the child was seen to exit, earns the receipt.
+    if let (Some(mode), Ok(Released::Dropped), Ok((WaitOutcome::Exited(_), sql_log))) =
+        (options.chrome, &released, &finished)
+    {
+        let queries = sql_log.as_ref().map(RunLog::statements_written);
+        let receipt = ui::format_run_receipt(&login, queries, started.elapsed(), &run_id, mode);
+        let _ = write!(io::stderr(), "{receipt}");
+    }
+    finished.map(|(outcome, _)| outcome)
 }
 
-/// Leaves the proxy to the lease, whose teardown stops it.
+/// Leaves the proxy to the lease, whose teardown stops it. Hands back the SQL log, if
+/// any, so the receipt can count its statements once teardown has finished.
 async fn run_child(
     signals: &mut RunSignals,
     lease: &Lease,
     options: &RunOptions<'_>,
     upstream: Endpoint,
     command: &[OsString],
-) -> Result<WaitOutcome, RunError> {
+    spinner: Spinner,
+) -> Result<(WaitOutcome, Option<RunLog>), RunError> {
     let login = lease.login();
     let token = random_base32(RUN_TOKEN_BYTES).map_err(RunError::Random)?;
-    let header = RunHeader {
+    let mut header = RunHeader {
         run_id: lease.run_id().to_owned(),
         started_at: SystemTime::now(),
         database: options.database.clone(),
         role: options.role.to_owned(),
         valid_until: lease.valid_until().to_owned(),
         max_ttl: Some(options.max_ttl),
+        pid: std::process::id(),
+        proxy_port: None,
         command: command.to_vec(),
         sql_log: options.sql_log,
     };
-    let run_log = runlog::open(
-        &header,
+    let run_log = runlog::create(
+        &header.run_id,
+        header.started_at,
         RunSecrets::new(token.clone(), login.password().clone()),
     )?;
     let database = upstream.database().to_owned();
-    let proxy = proxy::start(
+    // The proxy binds its own port, so the header waits for it. No statement can arrive
+    // first: only the child, spawned below, has the token.
+    let proxy = match proxy::start(
         upstream,
         login.clone(),
         token.clone(),
-        options.sql_log.then_some(run_log),
+        options.sql_log.then(|| run_log.clone()),
         lease.access_deadline(),
     )
-    .await?;
+    .await
+    {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            // A header that can't be written stays the error to report, as before the split.
+            run_log.write_header(&header)?;
+            return Err(err.into());
+        }
+    };
     let port = proxy.port();
     lease.attach_proxy(proxy).await;
+    header.proxy_port = Some(port);
+    run_log.write_header(&header)?;
+    let sql_log = options.sql_log.then_some(run_log);
+    // The child owns the terminal from its spawn on, so the spinner is gone before then.
+    spinner.finish().await;
+    if let Some(mode) = options.chrome {
+        let frame = RunFrame {
+            alias: options.database,
+            role: options.role,
+            read_only: options.grant.read_only,
+            port,
+            ttl: LEASE_AHEAD.min(options.max_ttl),
+            max_ttl: options.max_ttl,
+        };
+        let _ = write!(io::stderr(), "{}", ui::format_run_start(&frame, mode));
+    }
     let finished = spawn_and_wait(signals, command, login.user(), &token, port, &database).await;
     if let Ok(WaitOutcome::TimedOut(signal)) = finished {
         let _ = writeln!(
@@ -130,7 +188,7 @@ async fn run_child(
             signal.name()
         );
     }
-    finished
+    finished.map(|outcome| (outcome, sql_log))
 }
 
 async fn spawn_and_wait(

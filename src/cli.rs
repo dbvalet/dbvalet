@@ -66,7 +66,8 @@ enum Command {
     },
     /// Run a command with a temporary login behind a local proxy, dropped when it exits.
     Run {
-        /// The database from dbvalet.toml. Needed when the file lists more than one.
+        /// The database from dbvalet.toml. When the file lists more than one, dbvalet asks on a
+        /// terminal and needs this flag otherwise.
         #[arg(long)]
         db: Option<DatabaseAlias>,
         /// A role dbvalet.toml lists for the database.
@@ -78,6 +79,9 @@ enum Command {
         /// Record only the run header, without command arguments or SQL statements.
         #[arg(long)]
         no_sql_log: bool,
+        /// Don't print the start and end lines on a terminal. Errors still print.
+        #[arg(long, short)]
+        quiet: bool,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
@@ -131,6 +135,8 @@ pub enum CliError {
     WriteStdout(#[source] io::Error),
     #[error("couldn't format JSON output")]
     SerializeJson(#[from] serde_json::Error),
+    #[error("no database chosen")]
+    PickDatabase(#[source] io::Error),
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
@@ -295,10 +301,21 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             role,
             allow_plaintext,
             no_sql_log,
+            quiet,
             command,
         } => {
             let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
             let config = config::find_and_load(&cwd)?;
+            let db = if offers_database_picker(
+                config.databases.len(),
+                db.as_ref(),
+                io::stdin().is_terminal(),
+                io::stderr().is_terminal(),
+            ) {
+                Some(pick_database(&config, stderr_mode)?)
+            } else {
+                db
+            };
             let (alias, database) = policy::choose_database(&config, db.as_ref())?;
             let grant = policy::choose_role(alias, database, &role)?;
             let max_ttl = policy::max_ttl(database);
@@ -311,6 +328,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 grant,
                 max_ttl,
                 sql_log: !no_sql_log,
+                chrome: (!quiet && io::stderr().is_terminal()).then_some(stderr_mode),
             };
             let outcome = run::run(&source, &options, upstream, &command).await?;
             Ok(exit_code(outcome))
@@ -353,6 +371,30 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             .await
         }
     }
+}
+
+/// Whether `dbvalet run` asks which database to use instead of refusing: only when there's
+/// a choice to make and someone at a terminal to make it.
+fn offers_database_picker(
+    databases: usize,
+    requested: Option<&DatabaseAlias>,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> bool {
+    databases > 1 && requested.is_none() && stdin_is_terminal && stderr_is_terminal
+}
+
+/// Asks on the terminal which of dbvalet.toml's databases to use. Esc or Ctrl-C cancels.
+fn pick_database(config: &config::Config, mode: StyleMode) -> Result<DatabaseAlias, CliError> {
+    // cliclack colours through `console`, which reads the environment itself, so it gets
+    // dbvalet's own --color and NO_COLOR decision instead.
+    console::set_colors_enabled(mode.is_styled());
+    console::set_colors_enabled_stderr(mode.is_styled());
+    let mut select = cliclack::select("Which database?");
+    for alias in config.databases.keys() {
+        select = select.item(alias.clone(), alias, "");
+    }
+    select.interact().map_err(CliError::PickDatabase)
 }
 
 /// Writes to stdout, treating a closed downstream pipe (`head`, `less`) as a clean stop.
@@ -609,6 +651,16 @@ mod tests {
         assert!(matches!(err, CliError::InvalidUtf8));
         assert!(!format!("{err}").contains("pw-prompt-9c1"));
         assert!(!format!("{err:?}").contains("pw-prompt-9c1"));
+    }
+
+    #[test]
+    fn the_database_picker_is_offered_only_for_several_databases_no_db_and_two_terminals() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        assert!(offers_database_picker(2, None, true, true));
+        assert!(!offers_database_picker(1, None, true, true));
+        assert!(!offers_database_picker(2, Some(&app), true, true));
+        assert!(!offers_database_picker(2, None, false, true));
+        assert!(!offers_database_picker(2, None, true, false));
     }
 
     #[test]
