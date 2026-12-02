@@ -429,7 +429,7 @@ fn format_header(header: &RunHeader, secrets: &RunSecrets) -> String {
         sanitize_single_line(&header.run_id),
         format_utc_rfc3339(header.started_at),
         sanitize_single_line(header.database.as_str()),
-        sanitize_single_line(&header.role),
+        role_label(&header.role),
         sanitize_single_line(&header.valid_until),
         header.pid,
     )
@@ -694,6 +694,14 @@ fn read_summary(path: &Path, fallback_run_id: &str) -> io::Result<RunSummary> {
     })
 }
 
+/// How a role name is shown: on one safe line, with a pasted password redacted, since
+/// dbvalet.toml names roles freely. Policy and PostgreSQL still get the exact name.
+pub(crate) fn role_label(role: &str) -> String {
+    let (redacted, _) =
+        redact_after_secret_keyword(&redact_uri_passwords(&sanitize_single_line(role)));
+    redacted
+}
+
 /// Returns whether a character can forge lines, inject terminal escapes, or reorder
 /// displayed text in a terminal or editor.
 fn needs_terminal_escape(ch: char) -> bool {
@@ -712,7 +720,7 @@ fn needs_terminal_escape(ch: char) -> bool {
 
 /// Replaces newlines and tabs with spaces and escapes control, Unicode line-separator, and
 /// bidirectional formatting characters so an entry stays on one safe terminal line.
-pub(crate) fn sanitize_single_line(text: &str) -> String {
+fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut prev_space = false;
@@ -1303,6 +1311,53 @@ mod tests {
         );
         assert_eq!(read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap(), "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_uri_shaped_role_name_is_redacted_in_the_header_and_the_start_frame() {
+        let mut header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+        header.role = "postgresql://admin:pw-role-key-71@db.example/app".to_owned();
+        let frame = crate::ui::RunFrame {
+            alias: &header.database,
+            role: &header.role,
+            read_only: true,
+            port: 54321,
+            ttl: Duration::from_secs(15 * 60),
+            max_ttl: Duration::from_secs(8 * 60 * 60),
+        };
+
+        let text = format_header(&header, &sample_secrets());
+        let shown = crate::ui::format_run_start(&frame, crate::ui::StyleMode::Plain);
+
+        assert!(
+            text.contains("role: postgresql://admin:[REDACTED]@db.example/app\n"),
+            "{text}"
+        );
+        assert!(
+            shown.contains(" · postgresql://admin:[REDACTED]@db.example/app (read-only) · "),
+            "{shown}"
+        );
+        assert!(!text.contains("pw-role-key-71") && !shown.contains("pw-role-key-71"));
+    }
+
+    #[test]
+    fn a_plain_role_name_leaves_the_header_exactly_as_before() {
+        let header = sample_header("aaaaaaaaaaaaaaaa", 1_795_688_130, &["psql"], true);
+
+        assert_eq!(
+            format_header(&header, &sample_secrets()),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             started_at: 2026-11-26T10:15:30Z\n\
+             database: app\n\
+             role: reader\n\
+             valid_until: 2026-11-26T10:30:00Z\n\
+             max_ttl: 480m\n\
+             sql_log: enabled\n\
+             pid: 4242\n\
+             proxy_port: 54321\n\
+             command: psql\n\
+             \n"
+        );
     }
 
     #[test]

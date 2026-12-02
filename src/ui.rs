@@ -609,8 +609,7 @@ pub fn format_run_start(frame: &RunFrame<'_>, mode: StyleMode) -> String {
     } else {
         "read-write"
     };
-    // dbvalet.toml names roles freely, so one can't break the line or steer the terminal.
-    let role = crate::runlog::sanitize_single_line(role);
+    let role = crate::runlog::role_label(role);
     let ttl = format_ttl(*ttl);
     let max_ttl = format_ttl(*max_ttl);
     match mode {
