@@ -732,19 +732,20 @@ fn copy_with_role_label(
     stream_terminal_safe(io::Cursor::new(header).chain(body), path, writer)
 }
 
-/// How a role read back from a run log is shown, outside the v0.1.0 list: a role holding a
-/// URI is a pasted connection string, hidden whole because the redactor can miss a password
-/// in its query; any other through [`role_label`].
+/// How a role read back from a run log is shown, outside the v0.1.0 list: a role that looks
+/// like a URI, by its `//` or `@` even with its `://` damaged, is a pasted connection string,
+/// hidden whole because the redactor can miss a password in it; any other through
+/// [`role_label`].
 fn shown_role(role: &str) -> String {
-    if role.contains("://") {
+    if role.contains("//") || role.contains('@') {
         REDACTED_SECRET.to_owned()
     } else {
         role_label(role)
     }
 }
 
-/// Every header key but `role` that a dbvalet writer has written (`format_header`): v0.1.0's,
-/// plus `pid` and `proxy_port` from #123.
+/// Every header key but `role` that `format_header` writes or has written. Add a key when the
+/// writer gains one, and never drop one: older logs still hold it.
 const HEADER_KEYS: [&str; 9] = [
     "run_id",
     "started_at",
@@ -781,11 +782,8 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, boo
                 _ => String::new(),
             };
             line = format!("role: {shown}\n").into_bytes();
-        } else if !HEADER_KEYS.iter().any(|key| {
-            line.strip_prefix(key.as_bytes())
-                .is_some_and(|rest| rest.starts_with(b": "))
-        }) {
-            // No dbvalet writer wrote it: it may be a role line whose key was damaged.
+        } else if !written_by_dbvalet(&line) {
+            // It may be a role line whose key or the newline before it was damaged.
             line = format!("{REDACTED_SECRET}\n").into_bytes();
         }
         header.extend_from_slice(&line);
@@ -794,6 +792,23 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, boo
         }
     }
     Ok((header, false))
+}
+
+/// Whether a header line other than `role` starts `<key>: ` for a key in [`HEADER_KEYS`],
+/// and, for `database`, holds an alias: the role line follows it in every writer, so a lost
+/// newline would join the role to it.
+fn written_by_dbvalet(line: &[u8]) -> bool {
+    let Some(value) = HEADER_KEYS
+        .iter()
+        .find_map(|key| line.strip_prefix(key.as_bytes())?.strip_prefix(b": "))
+    else {
+        return false;
+    };
+    !line.starts_with(b"database: ")
+        || std::str::from_utf8(value).is_ok_and(|value| {
+            let alias = value.strip_suffix('\n').unwrap_or(value);
+            alias.parse::<DatabaseAlias>().is_ok()
+        })
 }
 
 /// Copies `reader` to `writer` with terminal controls and invalid UTF-8 escaped.
@@ -2242,7 +2257,9 @@ mod tests {
 
     #[test]
     fn a_header_line_no_dbvalet_writer_wrote_is_hidden_by_last_and_by_its_id() {
-        let prefixes: [&[u8]; 11] = [
+        let prefixes: [&[u8]; 13] = [
+            b"database: approle: ",
+            b"database: ",
             b"role ",
             b"ro\0e: ",
             b"role= ",
@@ -2278,6 +2295,34 @@ mod tests {
             let expected = "run_id: aaaaaaaaaaaaaaaa\n[REDACTED]\nsql_log: enabled\n\nbody\n";
             assert_eq!(String::from_utf8(last).unwrap(), expected, "{prefix:?}");
             assert_eq!(String::from_utf8(by_id).unwrap(), expected, "{prefix:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_v0_1_0_role_holding_a_uri_whose_separator_is_damaged_is_hidden_whole() {
+        for role in [
+            "postgresql:\0//u:pw-uri-separator-31@db/app",
+            "postgresql:\u{a0}//u:pw-uri-separator-31@db/app",
+        ] {
+            let dir = temp_runs_dir("legacy-role-damaged-uri");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+                format!("run_id: aaaaaaaaaaaaaaaa\nrole: {role}\n\n"),
+            )
+            .unwrap();
+
+            let mut last = Vec::new();
+            copy_newest_to_in(&dir, &mut last).unwrap();
+            let mut by_id = Vec::new();
+            copy_to_in(&dir, "aaaaaaaaaaaaaaaa", &mut by_id).unwrap();
+            let newest = read_newest_in(&dir).unwrap().unwrap();
+
+            let expected = "run_id: aaaaaaaaaaaaaaaa\nrole: [REDACTED]\n\n";
+            assert_eq!(String::from_utf8(last).unwrap(), expected, "{role:?}");
+            assert_eq!(String::from_utf8(by_id).unwrap(), expected, "{role:?}");
+            assert_eq!(newest.summary.role_shown(), "[REDACTED]", "{role:?}");
             let _ = fs::remove_dir_all(&dir);
         }
     }
