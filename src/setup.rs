@@ -104,8 +104,7 @@ pub async fn run(
     let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
     tokio::time::sleep(PROMPT_SETTLE).await;
     let _ = console::Term::stderr().show_cursor();
-    // Last, dropping unread keys in the same step: TCSAFLUSH also waits out paused output.
-    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &saved);
+    restore_dropping_input(&saved);
     std::process::exit(128 + signal as i32);
 }
 
@@ -281,10 +280,19 @@ impl EchoOff {
 impl Drop for EchoOff {
     fn drop(&mut self) {
         // Keys typed after the prompt stopped reading, such as the rest of a paste after Ctrl-C,
-        // would reach the shell and be echoed there. TCSAFLUSH drops them in the same step that
-        // restores the mode, so none arrive in between.
-        let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &self.0);
+        // would reach the shell and be echoed there.
+        restore_dropping_input(&self.0);
     }
+}
+
+/// Restores stdin's mode, dropping unread input. TCSAFLUSH drops it in the same step as the
+/// restore, so no key lands in between. On Linux it skips the PTY's staging buffer, which only an
+/// explicit flush empties, so flush first.
+/// shortcut: Linux still flushes and sets the mode under separate locks, so a key its input
+/// worker delivers in that instant survives; only a key loop setup owns would close it (#136).
+fn restore_dropping_input(saved: &Termios) {
+    let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
+    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, saved);
 }
 
 async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<String>, SetupError> {
