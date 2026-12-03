@@ -15,13 +15,13 @@ use nix::sys::termios::{self, FlushArg, LocalFlags, SetArg, SpecialCharacterIndi
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind};
 
-use crate::DatabaseAlias;
 use crate::config::{self, ConfigError, RoleGrant};
 use crate::endpoint::{Endpoint, EndpointError, Tls, TrustRoot};
 use crate::keychain::{self, AdminLogin, KeychainError};
 use crate::runlog;
 use crate::source::direct::{self, InitError};
 use crate::ui::{self, StyleMode};
+use crate::{DatabaseAlias, InvalidAlias};
 
 const DEFAULT_ALIAS: &str = "app";
 /// How long a prompt gets, after a stop signal, to finish the key it is handling.
@@ -36,6 +36,8 @@ pub enum SetupError {
     NotATerminal { alias: String },
     #[error("setup cancelled")]
     Cancelled,
+    #[error(transparent)]
+    Alias(#[from] InvalidAlias),
     #[error("couldn't ask on the terminal")]
     Prompt(#[source] io::Error),
     #[error(transparent)]
@@ -101,9 +103,9 @@ pub async fn run(
     // setup owns, stopped before restoring, would close that (#136).
     let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
     tokio::time::sleep(PROMPT_SETTLE).await;
-    let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
-    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &saved);
     let _ = console::Term::stderr().show_cursor();
+    // Last, dropping unread keys in the same step: TCSAFLUSH also waits out paused output.
+    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &saved);
     std::process::exit(128 + signal as i32);
 }
 
@@ -180,12 +182,28 @@ fn prompt_failed(err: io::Error) -> SetupError {
     }
 }
 
+/// Masked, because a connection string pasted one question early would otherwise be drawn.
 fn ask_alias() -> Result<DatabaseAlias, SetupError> {
-    cliclack::input("Alias for this database")
-        .default_input(DEFAULT_ALIAS)
-        .validate(|input: &String| input.parse::<DatabaseAlias>().map(drop))
-        .interact()
-        .map_err(prompt_failed)
+    let answer = cliclack::password(format!(
+        "Alias for this database (Enter for `{DEFAULT_ALIAS}`)"
+    ))
+    .allow_empty()
+    .validate(|input: &String| alias_or_default(input).map(drop))
+    .interact()
+    .map(SecretString::from)
+    .map_err(prompt_failed)?;
+    let alias = alias_or_default(answer.expose_secret())?;
+    cliclack::log::remark(format!("alias: {alias}")).map_err(prompt_failed)?;
+    Ok(alias)
+}
+
+fn alias_or_default(input: &str) -> Result<DatabaseAlias, InvalidAlias> {
+    (if input.is_empty() {
+        DEFAULT_ALIAS
+    } else {
+        input
+    })
+    .parse()
 }
 
 /// Whether to overwrite the stored login: only the typed word `replace` does. A yes/no confirm
@@ -263,18 +281,22 @@ impl EchoOff {
 impl Drop for EchoOff {
     fn drop(&mut self) {
         // Keys typed after the prompt stopped reading, such as the rest of a paste after Ctrl-C,
-        // would reach the shell and be echoed there.
-        let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
-        let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0);
+        // would reach the shell and be echoed there. TCSAFLUSH drops them in the same step that
+        // restores the mode, so none arrive in between.
+        let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &self.0);
     }
 }
 
 async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<String>, SetupError> {
-    cliclack::log::step(format!("Connecting to {}", admin.endpoint())).map_err(prompt_failed)?;
+    cliclack::log::step(format!(
+        "Connecting to {}",
+        runlog::name_label(&admin.endpoint().to_string())
+    ))
+    .map_err(prompt_failed)?;
     let schemas = direct::list_schemas(alias, admin).await?;
     if schemas.is_empty() {
         return Err(SetupError::NoSchemas {
-            database: admin.endpoint().database().to_owned(),
+            database: runlog::name_label(admin.endpoint().database()),
         });
     }
     ask(move || {
@@ -284,16 +306,11 @@ async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<St
             .required(true);
         // Any role that can create a schema names it, so it is shown escaped and granted as is.
         for schema in &schemas {
-            select = select.item(schema.clone(), shown(schema), "");
+            select = select.item(schema.clone(), runlog::name_label(schema), "");
         }
         select.interact().map_err(prompt_failed)
     })
     .await
-}
-
-/// A name from the database, on one line with its control characters escaped.
-fn shown(name: &str) -> String {
-    runlog::sanitize_single_line(name)
 }
 
 async fn grant_reader(
@@ -306,17 +323,17 @@ async fn grant_reader(
         "dbvalet_reader can read the tables in {} of database `{}`",
         schemas
             .iter()
-            .map(|schema| shown(schema))
+            .map(|schema| runlog::name_label(schema))
             .collect::<Vec<_>>()
             .join(", "),
-        shown(&report.database)
+        runlog::name_label(&report.database)
     ))
     .map_err(prompt_failed)?;
     for (schema, count) in &report.unreadable_tables {
         cliclack::log::warning(format!(
             "{count} existing tables in `{}` stay unreadable because another role \
              owns them: their owner must GRANT SELECT on them TO dbvalet_reader",
-            shown(schema)
+            runlog::name_label(schema)
         ))
         .map_err(prompt_failed)?;
     }
@@ -638,10 +655,20 @@ mod tests {
     }
 
     #[test]
+    fn names_that_differ_only_in_control_whitespace_or_backslashes_are_shown_differently() {
+        let names = ["two\nlines", "two lines", "two\tlines", "a\\u{1b}", "a\x1b"];
+
+        let shown: std::collections::BTreeSet<_> =
+            names.iter().map(|name| runlog::name_label(name)).collect();
+
+        assert_eq!(shown.len(), names.len(), "{shown:?}");
+    }
+
+    #[test]
     fn a_name_from_the_database_is_shown_without_its_control_characters() {
         let name = "evil\x1b]0;PWNED\x07wipe\x1b[2Jtwo\nlines";
 
-        let shown = shown(name);
+        let shown = runlog::name_label(name);
 
         assert!(!shown.chars().any(char::is_control), "{shown:?}");
         assert!(

@@ -34,7 +34,7 @@ fn admin_with_own_database(name: &str, attributes: &str) -> PathBuf {
 /// Like [`admin_with_own_database`] for a CREATEROLE admin. Another test's superuser may already
 /// have created dbvalet_reader, and on 16+ only a superuser or a holder of ADMIN OPTION can then
 /// give this admin ADMIN on it, so it gets that alone here and init must add INHERIT and SET.
-fn createrole_admin_with_own_database(name: &str) -> PathBuf {
+pub(crate) fn createrole_admin_with_own_database(name: &str) -> PathBuf {
     let dir = admin_with_own_database(name, "CREATEROLE");
     create_reader_group();
     if server_version_num() >= 160000 {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{
-    SetArg, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr, tcsetattr,
+    LocalFlags, SetArg, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr, tcsetattr,
 };
 use nix::unistd::Pid;
 
@@ -17,8 +17,6 @@ const TEST_KEYCHAIN_VAR: &str = "DBVALET_TEST_KEYCHAIN";
 /// How long a wizard test may take from spawn to exit.
 const SETUP_RUN_LIMIT: Duration = Duration::from_secs(10);
 const ESCAPE: &[u8] = b"\x1b";
-/// How long a step with no text to wait for pauses, as a person would between keys.
-const KEY_GAP: Duration = Duration::from_millis(50);
 
 fn empty_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -38,8 +36,8 @@ struct SetupRun {
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
-/// step, waits until the terminal shows its text (or for [`KEY_GAP`], when it has none), then
-/// types its keys. A terminal that `echoes`
+/// step, waits until the terminal shows its text (or, when it has none, until a prompt reads a
+/// key), then types its keys. A terminal that `echoes`
 /// starts as a user's does; otherwise it starts raw, so it never echoes what the test types.
 fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]) -> SetupRun {
     drive_setup(dir, args, echoes, steps, None)
@@ -97,7 +95,7 @@ fn drive_setup(
     let mut seen_up_to = 0;
     for (text, keys) in steps {
         if text.is_empty() {
-            std::thread::sleep(KEY_GAP);
+            wait_for_key_read(&master, &mut child, &shown, deadline);
         }
         loop {
             let unseen = String::from_utf8_lossy(&shown[seen_up_to..]).into_owned();
@@ -148,6 +146,26 @@ fn take_unread(mut reader: std::fs::File) -> Vec<u8> {
     let mut unread = Vec::new();
     let _ = reader.read_to_end(&mut unread);
     unread
+}
+
+/// Waits until a prompt is reading a key. console turns ISIG off for each read, so Ctrl-C typed
+/// now is a key; with ISIG on, a terminal that isn't setup's controlling one would swallow it.
+fn wait_for_key_read(
+    terminal: &std::fs::File,
+    child: &mut std::process::Child,
+    shown: &[u8],
+    deadline: Instant,
+) {
+    while tcgetattr(terminal)
+        .unwrap()
+        .local_flags
+        .contains(LocalFlags::ISIG)
+    {
+        if Instant::now() > deadline {
+            kill_and_fail(child, shown, "never read a key");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
@@ -287,6 +305,51 @@ fn a_connection_string_pasted_into_a_terminal_that_echoes_is_never_shown() {
 }
 
 #[test]
+fn enter_at_the_alias_prompt_takes_app_and_shows_it() {
+    let dir = empty_dir("setup-alias-default");
+
+    let run = answer_setup(
+        &dir,
+        &[],
+        true,
+        &[
+            ("Alias for this database", b""),
+            ("", b"\r"),
+            ("Admin connection string", ESCAPE),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(run.terminal.contains("alias: app"), "{}", run.terminal);
+}
+
+#[test]
+fn a_connection_string_pasted_at_the_alias_prompt_is_never_shown() {
+    let dir = empty_dir("setup-alias-paste");
+
+    let run = answer_setup(
+        &dir,
+        &[],
+        true,
+        &[
+            ("Alias for this database", b""),
+            ("", b"postgresql://admin:pw-setup-alias-3f9@localhost/app\r"),
+            // Refused and asked again.
+            ("a database alias uses only letters", ESCAPE),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(
+        !run.terminal.contains("pw-setup-alias-3f9"),
+        "terminal: {}",
+        run.terminal
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "wrote {left:?}");
+}
+
+#[test]
 fn ctrl_c_typed_with_a_paste_at_the_connection_string_prompt_leaves_none_of_it_for_the_shell() {
     let dir = empty_dir("setup-ctrl-c-paste");
 
@@ -318,20 +381,13 @@ fn ctrl_c_with_keys_typed_ahead_at_the_alias_prompt_leaves_none_of_them_for_the_
         &dir,
         &[],
         true,
-        // Typed once the prompt waits for a key; a terminal without a session for setup, like
-        // this one, would otherwise swallow Ctrl-C instead of signalling.
         &[
             ("Alias for this database", b""),
             ("", b"\x03echo TYPED-AHEAD\r"),
         ],
     );
 
-    // Ctrl-C cancels the prompt (1) or, between its key reads, arrives as SIGINT (130).
-    assert!(
-        matches!(run.status.code(), Some(1 | 130)),
-        "terminal: {}",
-        run.terminal
-    );
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
     assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
     assert_eq!(String::from_utf8_lossy(&run.unread), "");
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
@@ -416,4 +472,9 @@ fn sigterm_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
 #[test]
 fn sighup_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
     a_signal_at_the_connection_string_prompt_restores_the_terminal("setup-sighup", Signal::SIGHUP);
+}
+
+#[test]
+fn sigint_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
+    a_signal_at_the_connection_string_prompt_restores_the_terminal("setup-sigint", Signal::SIGINT);
 }

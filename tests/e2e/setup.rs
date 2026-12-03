@@ -8,9 +8,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use nix::sys::termios::{SetArg, SpecialCharacterIndices, cfmakeraw, tcgetattr, tcsetattr};
+use nix::sys::termios::{
+    LocalFlags, SetArg, SpecialCharacterIndices, cfmakeraw, tcgetattr, tcsetattr,
+};
 
-use crate::init::{GRANTS_SNAPSHOT, admin_sql, superuser_text_in};
+use crate::init::{
+    GRANTS_SNAPSHOT, admin_sql, createrole_admin_with_own_database, superuser_text_in,
+};
 use crate::support::{DBVALET, doctor, login, run_in, superuser_sql, text};
 
 /// How long a wizard run may take from spawn to exit.
@@ -66,8 +70,8 @@ struct SetupRun {
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal, which
-/// starts in a user's echoing mode. For each step, waits until the terminal shows its text (or
-/// for [`KEY_GAP`], when it has none), then types its keys.
+/// starts in a user's echoing mode. For each step, waits until the terminal shows its text (or,
+/// when it has none, for [`KEY_GAP`] and then until a prompt reads a key), then types its keys.
 fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
@@ -107,6 +111,7 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
     for (text, keys) in steps {
         if text.is_empty() {
             std::thread::sleep(KEY_GAP);
+            wait_for_key_read(&master, &mut child, &shown, deadline);
         }
         loop {
             let unseen = String::from_utf8_lossy(&shown[seen_up_to..]).into_owned();
@@ -154,6 +159,38 @@ fn take_unread(mut reader: std::fs::File) -> Vec<u8> {
     unread
 }
 
+/// Waits until a prompt is reading a key. console turns ISIG off for each read, so Ctrl-C typed
+/// now is a key; with ISIG on, a terminal that isn't setup's controlling one would swallow it.
+fn wait_for_key_read(
+    terminal: &std::fs::File,
+    child: &mut std::process::Child,
+    shown: &[u8],
+    deadline: Instant,
+) {
+    while tcgetattr(terminal)
+        .unwrap()
+        .local_flags
+        .contains(LocalFlags::ISIG)
+    {
+        if Instant::now() > deadline {
+            kill_and_fail(child, shown, "never read a key");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs `sql` as the superuser in the database `name`.
+fn superuser_sql_in(name: &str, sql: &str) {
+    let url = format!("postgresql://postgres:e2e-throwaway@localhost:5432/{name}");
+    crate::support::runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client.batch_execute(sql).await.unwrap();
+    });
+}
+
 fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
     let _ = child.kill();
     let _ = child.wait();
@@ -180,6 +217,11 @@ fn setup_on_a_fresh_database_stores_the_login_grants_both_schemas_and_creates_db
 
     assert_eq!(run.status.code(), Some(0), "terminal: {}", run.terminal);
     assert!(!run.terminal.contains(&format!("pw-{name}")));
+    assert!(
+        run.terminal.contains(&format!("alias: {name}")),
+        "terminal: {}",
+        run.terminal
+    );
     // The terminal writes each newline as `\r\n`.
     assert!(
         run.terminal
@@ -312,12 +354,7 @@ fn ctrl_c_with_a_paste_at_the_replace_question_shows_none_of_it_and_leaves_none_
 
     let run = answer_setup(&dir, &[name], &[(REPLACE_QUESTION, b""), ("", &burst)]);
 
-    // Ctrl-C cancels the prompt (1) or, between its key reads, arrives as SIGINT (130).
-    assert!(
-        matches!(run.status.code(), Some(1 | 130)),
-        "{}",
-        run.terminal
-    );
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
     assert!(
         !run.terminal.contains(&format!("pw-{name}")),
         "{}",
@@ -373,11 +410,7 @@ fn ctrl_c_with_keys_typed_ahead_at_the_schema_list_leaves_none_of_them_for_the_s
         ],
     );
 
-    assert!(
-        matches!(run.status.code(), Some(1 | 130)),
-        "{}",
-        run.terminal
-    );
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
     assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
     assert_eq!(String::from_utf8_lossy(&run.unread), "");
 }
@@ -402,11 +435,7 @@ fn ctrl_c_with_keys_typed_ahead_at_the_append_question_leaves_none_of_them_for_t
         ],
     );
 
-    assert!(
-        matches!(run.status.code(), Some(1 | 130)),
-        "{}",
-        run.terminal
-    );
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
     assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
     assert_eq!(String::from_utf8_lossy(&run.unread), "");
     assert_eq!(
@@ -417,7 +446,7 @@ fn ctrl_c_with_keys_typed_ahead_at_the_append_question_leaves_none_of_them_for_t
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn schema_names_holding_terminal_controls_are_listed_escaped() {
+fn a_schema_named_with_terminal_controls_is_listed_escaped_and_granted_by_its_exact_name() {
     let name = "e2e_setup_hostile_schemas";
     let dir = admin_with_two_schemas(name);
     admin_sql(
@@ -429,20 +458,68 @@ fn schema_names_holding_terminal_controls_are_listed_escaped() {
           END $$;",
     );
 
+    // Listed as billing, evil…, public, two…, wipe…, with the cursor on public: Up picks evil….
     let run = answer_setup(
         &dir,
         &[name],
         &[
             ("Admin connection string", url(name).as_bytes()),
-            ("Schemas dbvalet_reader may read", b""),
-            ("", ESCAPE),
+            ("Schemas dbvalet_reader may read", UP_SPACE_ENTER),
         ],
     );
+    let usage = superuser_text_in(
+        name,
+        r"SELECT has_schema_privilege('dbvalet_reader', oid, 'USAGE')::text
+          FROM pg_namespace WHERE nspname = E'evil\x1b]0;PWNED\x07'",
+    );
 
-    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
-    assert!(run.terminal.contains("evil"), "{}", run.terminal);
+    assert_eq!(run.status.code(), Some(0), "{}", run.terminal);
+    assert!(
+        run.terminal.contains(r"evil\u{1b}]0;PWNED\u{7}"),
+        "{}",
+        run.terminal
+    );
+    assert!(run.terminal.contains(r"two\u{a}lines"), "{}", run.terminal);
     assert!(!run.terminal.contains("\x1b]0;PWNED"), "{}", run.terminal);
     assert!(!run.terminal.contains("wipe\x1b[2J"), "{}", run.terminal);
     assert!(!run.terminal.contains("two\nlines"), "{}", run.terminal);
     assert!(!run.terminal.contains("two\r\nlines"), "{}", run.terminal);
+    assert_eq!(usage, "true");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_grant_with_no_effect_on_a_schema_named_with_terminal_controls_is_reported_escaped() {
+    let name = "e2e_setup_hostile_denied";
+    let dir = createrole_admin_with_own_database(name);
+    // Another role owns it, and the admin may only use it, so its grant only warns.
+    superuser_sql_in(
+        name,
+        &format!(
+            r"DO $$ BEGIN
+                EXECUTE format('CREATE SCHEMA %I AUTHORIZATION postgres', E'evil\x1b]0;PWNED\x07');
+                EXECUTE format('GRANT USAGE ON SCHEMA %I TO {name}', E'evil\x1b]0;PWNED\x07');
+              END $$;"
+        ),
+    );
+
+    // Listed as evil…, public, with the cursor on public: Up picks evil….
+    let run = answer_setup(
+        &dir,
+        &[name],
+        &[
+            (REPLACE_QUESTION, ENTER),
+            ("Schemas dbvalet_reader may read", UP_SPACE_ENTER),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
+    assert!(run.terminal.contains("had no effect"), "{}", run.terminal);
+    assert!(
+        run.terminal.contains(r"evil\u{1b}]0;PWNED\u{7}"),
+        "{}",
+        run.terminal
+    );
+    assert!(!run.terminal.contains("\x1b]0;PWNED"), "{}", run.terminal);
+    assert!(!dir.join("dbvalet.toml").exists());
 }

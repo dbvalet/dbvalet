@@ -9,6 +9,7 @@ use super::{
 };
 use crate::DatabaseAlias;
 use crate::keychain::AdminLogin;
+use crate::runlog::{name_label, sanitize_single_line};
 
 /// A concurrent `init` may create the role between the check and the create, so a duplicate
 /// counts as success. The admin's membership comes from `createrole_self_grant` on 16+.
@@ -296,9 +297,10 @@ async fn check_reach(
         .map_err(sql_failed)?
         .get(0);
     if !can_connect {
+        // Escaped for the terminal: any role that can create a database or schema names it.
         return Err(InitError::DatabaseNotGranted {
-            database: database.to_owned(),
-            quoted: quote_ident(database),
+            database: name_label(database),
+            quoted: name_label(&quote_ident(database)),
         });
     }
     let mut unreadable_tables = Vec::new();
@@ -320,8 +322,8 @@ async fn check_reach(
         let (usage, unreadable): (bool, i64) = (row.get(0), row.get(1));
         if !usage {
             return Err(InitError::SchemaNotGranted {
-                schema: schema.clone(),
-                quoted: quote_ident(schema),
+                schema: name_label(schema),
+                quoted: name_label(&quote_ident(schema)),
             });
         }
         if unreadable > 0 {
@@ -359,8 +361,9 @@ fn user_schemas(mut names: Vec<String>) -> Vec<String> {
 }
 
 fn sql_failed(err: tokio_postgres::Error) -> InitError {
+    // The server's message can quote a schema's name.
     InitError::Sql {
-        reason: describe_sql_error(&err),
+        reason: sanitize_single_line(&describe_sql_error(&err)),
     }
 }
 
