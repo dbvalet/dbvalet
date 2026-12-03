@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use nix::sys::termios::{self, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
+use nix::sys::signal::Signal;
+use nix::sys::termios::{self, FlushArg, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
 use secrecy::SecretString;
+use tokio::signal::unix::{self, SignalKind};
 
 use crate::DatabaseAlias;
 use crate::config::{self, ConfigError, RoleGrant};
@@ -21,6 +23,8 @@ use crate::source::direct::{self, InitError};
 use crate::ui::{self, StyleMode};
 
 const DEFAULT_ALIAS: &str = "app";
+/// How long a prompt gets, after a stop signal, to finish the key it is handling.
+const PROMPT_SETTLE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
@@ -46,6 +50,8 @@ pub enum SetupError {
          `dbvalet setup {alias}` again to reuse or replace it"
     )]
     StoredMeanwhile { alias: DatabaseAlias },
+    #[error("couldn't watch for signals")]
+    WatchSignals(#[source] io::Error),
     #[error("couldn't read the current directory")]
     CurrentDirectory(#[source] io::Error),
     #[error("couldn't write to stdout")]
@@ -67,6 +73,36 @@ pub async fn run(
         });
     }
     let cwd = std::env::current_dir().map_err(SetupError::CurrentDirectory)?;
+    let saved = termios::tcgetattr(io::stdin()).map_err(|err| SetupError::Prompt(err.into()))?;
+    let watch = |kind| unix::signal(kind).map_err(SetupError::WatchSignals);
+    let mut terminate = watch(SignalKind::terminate())?;
+    let mut hangup = watch(SignalKind::hangup())?;
+    let mut interrupt = watch(SignalKind::interrupt())?;
+    // Prompts run off this thread, so a signal is seen while one waits for a key.
+    let signal = tokio::select! {
+        result = walk(&cwd, alias, allow_plaintext, stdout_mode, stderr_mode) => return result,
+        _ = terminate.recv() => Signal::SIGTERM,
+        _ = hangup.recv() => Signal::SIGHUP,
+        _ = interrupt.recv() => Signal::SIGINT,
+    };
+    // A prompt may have left echo off or the cursor hidden. Its thread still sets the terminal's
+    // mode around each key it reads, so drop the keys it hasn't read (they would otherwise reach
+    // the shell) and let it settle back into waiting for one before restoring. That thread also
+    // keeps the runtime from shutting down, so exit from here.
+    let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
+    tokio::time::sleep(PROMPT_SETTLE).await;
+    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &saved);
+    let _ = console::Term::stderr().show_cursor();
+    std::process::exit(128 + signal as i32);
+}
+
+async fn walk(
+    cwd: &Path,
+    alias: Option<DatabaseAlias>,
+    allow_plaintext: bool,
+    stdout_mode: StyleMode,
+    stderr_mode: StyleMode,
+) -> Result<ExitCode, SetupError> {
     // cliclack colours through `console`, which reads the environment itself, so it gets
     // dbvalet's own --color and NO_COLOR decision instead.
     console::set_colors_enabled(stderr_mode.is_styled());
@@ -75,13 +111,18 @@ pub async fn run(
 
     let alias = match alias {
         Some(alias) => alias,
-        None => ask_alias()?,
+        None => ask(ask_alias).await?,
     };
     let stored_before = keychain::contains(&alias)?;
-    let new_login = if stored_before && !ask_replace(&alias)? {
+    let replace = {
+        let alias = alias.clone();
+        move || ask_replace(&alias)
+    };
+    let new_login = if stored_before && !ask(replace).await? {
         None
     } else {
-        Some(ask_connection_string(&alias, allow_plaintext)?)
+        let alias = alias.clone();
+        Some(ask(move || ask_connection_string(&alias, allow_plaintext)).await?)
     };
     let admin = match &new_login {
         Some(connection_string) => keychain::check(&alias, connection_string, allow_plaintext)?,
@@ -104,10 +145,19 @@ pub async fn run(
         .map_err(prompt_failed)?;
     }
     grant_reader(&alias, &admin, &schemas).await?;
-    write_config(&cwd, &alias)?;
+    write_config(cwd, &alias).await?;
     cliclack::outro(format!("Checking `{alias}`")).map_err(prompt_failed)?;
 
-    check_and_print(&cwd, &alias, allow_plaintext, stdout_mode).await
+    check_and_print(cwd, &alias, allow_plaintext, stdout_mode).await
+}
+
+/// Runs a prompt on a blocking thread, so `run` can still act on a signal while it waits.
+async fn ask<T: Send + 'static>(
+    prompt: impl FnOnce() -> Result<T, SetupError> + Send + 'static,
+) -> Result<T, SetupError> {
+    tokio::task::spawn_blocking(prompt)
+        .await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))
 }
 
 fn prompt_failed(err: io::Error) -> SetupError {
@@ -205,14 +255,17 @@ async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<St
             database: admin.endpoint().database().to_owned(),
         });
     }
-    let public = schemas.iter().filter(|schema| *schema == "public").cloned();
-    let mut select = cliclack::multiselect("Schemas dbvalet_reader may read")
-        .initial_values(public.collect())
-        .required(true);
-    for schema in &schemas {
-        select = select.item(schema.clone(), schema, "");
-    }
-    select.interact().map_err(prompt_failed)
+    ask(move || {
+        let public = schemas.iter().filter(|schema| *schema == "public").cloned();
+        let mut select = cliclack::multiselect("Schemas dbvalet_reader may read")
+            .initial_values(public.collect())
+            .required(true);
+        for schema in &schemas {
+            select = select.item(schema.clone(), schema, "");
+        }
+        select.interact().map_err(prompt_failed)
+    })
+    .await
 }
 
 async fn grant_reader(
@@ -239,7 +292,7 @@ async fn grant_reader(
 
 /// Creates `dbvalet.toml`, or appends this alias's entry to the nearest one after a yes. A file
 /// that already lists the alias is left as it is.
-fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
+async fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
     let entry = config::reader_entry(alias);
     let Some(path) = config::find(cwd) else {
         let path = cwd.join(config::FILE_NAME);
@@ -272,10 +325,14 @@ fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
         entry.trim_end(),
     )
     .map_err(prompt_failed)?;
-    let append = cliclack::confirm(format!("Append it to {}?", path.display()))
-        .initial_value(true)
-        .interact()
-        .map_err(prompt_failed)?;
+    let question = format!("Append it to {}?", path.display());
+    let append = ask(move || {
+        cliclack::confirm(question)
+            .initial_value(true)
+            .interact()
+            .map_err(prompt_failed)
+    })
+    .await?;
     if !append {
         return cliclack::log::warning(format!(
             "Left {} unchanged: add the entry above before `dbvalet run`",

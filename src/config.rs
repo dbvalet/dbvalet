@@ -178,6 +178,8 @@ pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<b
     let Some(appended) = appended else {
         return Ok(false);
     };
+    // shortcut: a process killed during this one write_all (SIGKILL, or SIGXFSZ past a file-size
+    // limit) can leave part of the entry behind; staging a sibling file and renaming would not.
     if let Err(source) = io::Write::write_all(&mut file, appended.as_bytes()) {
         // A part-written entry would leave the file invalid, so cut it back off.
         let _ = file.set_len(existing.len() as u64);

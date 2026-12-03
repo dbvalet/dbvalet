@@ -6,7 +6,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
+use nix::unistd::Pid;
 
 const DBVALET: &str = env!("CARGO_BIN_EXE_dbvalet");
 const TEST_KEYCHAIN_VAR: &str = "DBVALET_TEST_KEYCHAIN";
@@ -25,12 +27,25 @@ fn empty_dir(name: &str) -> PathBuf {
 struct SetupRun {
     status: ExitStatus,
     terminal: String,
+    /// The terminal's modes before setup started, and after it exited.
+    modes: (Termios, Termios),
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
 /// step, waits until the terminal shows its text, then types its keys. A terminal that `echoes`
 /// starts as a user's does; otherwise it starts raw, so it never echoes what the test types.
 fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]) -> SetupRun {
+    drive_setup(dir, args, echoes, steps, None)
+}
+
+/// Like [`answer_setup`], then sends `signal` to setup once every step's keys are typed.
+fn drive_setup(
+    dir: &Path,
+    args: &[&str],
+    echoes: bool,
+    steps: &[(&str, &[u8])],
+    signal: Option<Signal>,
+) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
     if !echoes {
@@ -38,6 +53,7 @@ fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]
         cfmakeraw(&mut termios);
         tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
     }
+    let modes_before = tcgetattr(&pty.slave).unwrap();
     let terminal_stdout = pty.slave.try_clone().unwrap();
     let terminal_stderr = pty.slave.try_clone().unwrap();
     let mut cmd = Command::new(DBVALET);
@@ -83,6 +99,9 @@ fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]
         }
         master.write_all(keys).unwrap();
     }
+    if let Some(signal) = signal {
+        kill(Pid::from_raw(child.id().try_into().unwrap()), signal).unwrap();
+    }
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -99,6 +118,7 @@ fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]
     SetupRun {
         status,
         terminal: String::from_utf8_lossy(&shown).into_owned(),
+        modes: (modes_before, tcgetattr(&master).unwrap()),
     }
 }
 
@@ -273,4 +293,47 @@ fn setup_with_stderr_redirected_refuses_before_any_prompt_and_names_the_scriptab
         "terminal: {}",
         String::from_utf8_lossy(&shown)
     );
+}
+
+fn a_signal_at_the_connection_string_prompt_restores_the_terminal(name: &str, signal: Signal) {
+    let dir = empty_dir(name);
+
+    let run = drive_setup(
+        &dir,
+        &["setup-signal"],
+        true,
+        &[("Admin connection string", b"postgresql://adm")],
+        Some(signal),
+    );
+
+    assert_eq!(
+        run.status.code(),
+        Some(128 + signal as i32),
+        "terminal: {}",
+        run.terminal
+    );
+    let (before, after) = &run.modes;
+    assert_eq!(after.local_flags, before.local_flags, "{}", run.terminal);
+    assert_eq!(after.input_flags, before.input_flags, "{}", run.terminal);
+    let hidden = run.terminal.rfind("\x1b[?25l");
+    assert!(
+        run.terminal.rfind("\x1b[?25h") > hidden,
+        "cursor left hidden: {}",
+        run.terminal
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "wrote {left:?}");
+}
+
+#[test]
+fn sigterm_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
+    a_signal_at_the_connection_string_prompt_restores_the_terminal(
+        "setup-sigterm",
+        Signal::SIGTERM,
+    );
+}
+
+#[test]
+fn sighup_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
+    a_signal_at_the_connection_string_prompt_restores_the_terminal("setup-sighup", Signal::SIGHUP);
 }
