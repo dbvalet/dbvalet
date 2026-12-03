@@ -350,13 +350,14 @@ pub fn read_newest() -> Result<Option<RunDetail>, RunLogError> {
     read_newest_in(&default_runs_dir()?)
 }
 
-/// Streams the newest run's log into `writer`, with its role shown through [`role_label`].
-/// Returns false when no run is logged.
+/// Streams the newest run's log into `writer`, as [`copy_to`] does. Returns false when no
+/// run is logged.
 pub fn copy_newest_to(writer: &mut impl Write) -> Result<bool, RunLogError> {
     copy_newest_to_in(&default_runs_dir()?, writer)
 }
 
-/// Streams the run log for `run_id` into `writer`.
+/// Streams the run log for `run_id` into `writer`, with its role line shown as
+/// [`RunSummary::role_shown`] shows it, and nothing past a header cut short.
 pub fn copy_to(run_id: &str, writer: &mut impl Write) -> Result<(), RunLogError> {
     let dir = default_runs_dir()?;
     copy_to_in(&dir, run_id, writer)
@@ -705,7 +706,7 @@ fn copy_to_in(
         path: path.clone(),
         source,
     })?;
-    stream_terminal_safe(file, &path, writer)
+    copy_with_role_label(BufReader::new(file), &path, writer)
 }
 
 fn copy_newest_to_in(dir: &Path, writer: &mut impl Write) -> Result<bool, RunLogError> {
@@ -2057,6 +2058,34 @@ mod tests {
         assert_eq!(
             String::from_utf8(newest).unwrap(),
             read_to_string(&dir, "aaaaaaaaaaaaaaaa").unwrap()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_shown_by_its_id_shows_a_pasted_password_in_a_v0_1_0_role_redacted() {
+        let dir = temp_runs_dir("by-id-legacy-role");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             role: postgresql://admin:pw-by-id-role-47@db/app\n\
+             sql_log: enabled\n\
+             \n\
+             2026-12-02T15:08:38Z [Q] select 1\n",
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        copy_to_in(&dir, "aaaaaaaaaaaaaaaa", &mut shown).unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\n\
+             role: [REDACTED]\n\
+             sql_log: enabled\n\
+             \n\
+             2026-12-02T15:08:38Z [Q] select 1\n"
         );
         let _ = fs::remove_dir_all(&dir);
     }
