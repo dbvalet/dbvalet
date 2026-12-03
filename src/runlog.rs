@@ -712,14 +712,23 @@ fn copy_newest_to_in(dir: &Path, writer: &mut impl Write) -> Result<bool, RunLog
     let Some((_, path, file)) = open_newest(dir)? else {
         return Ok(false);
     };
-    let mut reader = BufReader::new(file);
-    let read_failed = |source| RunLogError::ReadFile {
-        path: path.clone(),
-        source,
-    };
-    let header = header_with_role_label(&mut reader).map_err(read_failed)?;
-    stream_terminal_safe(io::Cursor::new(header).chain(reader), &path, writer)?;
+    copy_with_role_label(BufReader::new(file), &path, writer)?;
     Ok(true)
+}
+
+fn copy_with_role_label(
+    mut reader: impl BufRead,
+    path: &Path,
+    writer: &mut impl Write,
+) -> Result<(), RunLogError> {
+    let (header, complete) =
+        header_with_role_label(&mut reader).map_err(|source| RunLogError::ReadFile {
+            path: path.to_owned(),
+            source,
+        })?;
+    // After a header cut short, the body is left unread: its next bytes may finish the role.
+    let body = reader.take(if complete { u64::MAX } else { 0 });
+    stream_terminal_safe(io::Cursor::new(header).chain(body), path, writer)
 }
 
 /// How a role read back from a run log is shown, outside the v0.1.0 list: a role holding a
@@ -733,10 +742,10 @@ fn shown_role(role: &str) -> String {
     }
 }
 
-/// The header's raw bytes, with its role line shown as [`RunSummary::role_shown`] shows it,
-/// where that changes it: a log written before roles were redacted may hold a pasted
-/// password there.
-fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+/// The header's raw bytes, with its role line shown as [`RunSummary::role_shown`] shows it
+/// (a log written before roles were redacted may hold a pasted password there), and whether
+/// it ended at its blank line. It stops at a line cut short, or at the line cap.
+fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, bool)> {
     let mut header = Vec::new();
     let mut line = Vec::new();
     for _ in 0..MAX_HEADER_LINES {
@@ -744,23 +753,29 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
         if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let end_of_header = line == b"\n" || line == b"\r\n";
-        if let Some(value) = line.strip_prefix(b"role: ") {
-            let shown = match value.strip_suffix(b"\n").map(std::str::from_utf8) {
+        if line == b"\n" || line == b"\r\n" {
+            header.extend_from_slice(&line);
+            return Ok((header, true));
+        }
+        let cut_short = !line.ends_with(b"\n");
+        if let Some(rest) = line.strip_prefix(b"role:") {
+            let role = rest
+                .strip_prefix(b" ")
+                .and_then(|value| value.strip_suffix(b"\n"))
+                .map(std::str::from_utf8);
+            let shown = match role {
                 Some(Ok(role)) => shown_role(role.strip_suffix('\r').unwrap_or(role)),
-                // Cut short or garbled, it may no longer look like the URI it holds.
-                Some(Err(_)) | None => String::new(),
+                // Cut short, garbled or damaged, it may no longer look like the URI it holds.
+                _ => String::new(),
             };
-            if shown.as_bytes() != value.strip_suffix(b"\n").unwrap_or(value) {
-                line = format!("role: {shown}\n").into_bytes();
-            }
+            line = format!("role: {shown}\n").into_bytes();
         }
         header.extend_from_slice(&line);
-        if end_of_header {
+        if cut_short {
             break;
         }
     }
-    Ok(header)
+    Ok((header, false))
 }
 
 /// Copies `reader` to `writer` with terminal controls and invalid UTF-8 escaped.
@@ -2121,6 +2136,91 @@ mod tests {
         );
         assert_eq!(newest.summary.role_shown(), "[REDACTED]");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_header_without_its_blank_line_by_the_line_cap_is_shown_no_further() {
+        let dir = temp_runs_dir("header-past-line-cap");
+        fs::create_dir_all(&dir).unwrap();
+        let mut log = "note: filler\n".repeat(MAX_HEADER_LINES);
+        log.push_str("role: postgresql://u:pw-line-cap-81@db/app\n\n");
+        fs::write(
+            dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+            log,
+        )
+        .unwrap();
+
+        let mut shown = Vec::new();
+        copy_newest_to_in(&dir, &mut shown).unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "note: filler\n".repeat(MAX_HEADER_LINES)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Hands out its chunks in turn, with an empty one read as end of file, the way a log
+    /// still being written can end mid-line and then grow.
+    struct GrowingFile(std::collections::VecDeque<&'static [u8]>);
+
+    impl io::Read for GrowingFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(chunk) = self.0.pop_front() else {
+                return Ok(0);
+            };
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn a_header_that_ends_mid_line_is_shown_no_further_even_if_its_file_grows() {
+        let file = GrowingFile(
+            [
+                &b"run_id: aaaaaaaaaaaaaaaa\nrole: postgresql://u:prefix"[..],
+                b"",
+                b"-pw-appended-58@db/app\nsql_log: enabled\n\n",
+            ]
+            .into(),
+        );
+
+        let mut shown = Vec::new();
+        copy_with_role_label(BufReader::new(file), Path::new("run.log"), &mut shown).unwrap();
+
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "run_id: aaaaaaaaaaaaaaaa\nrole: \n"
+        );
+    }
+
+    #[test]
+    fn a_v0_1_0_role_whose_separator_is_damaged_is_shown_blank() {
+        for separator in [&b"\xff"[..], b"\t", b""] {
+            let dir = temp_runs_dir("legacy-role-damaged-separator");
+            fs::create_dir_all(&dir).unwrap();
+            let log = [
+                &b"run_id: aaaaaaaaaaaaaaaa\nrole:"[..],
+                separator,
+                b"postgresql://u:pw-separator-29@db/app\n\n",
+            ]
+            .concat();
+            fs::write(
+                dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+                log,
+            )
+            .unwrap();
+
+            let mut shown = Vec::new();
+            copy_newest_to_in(&dir, &mut shown).unwrap();
+
+            assert_eq!(
+                String::from_utf8(shown).unwrap(),
+                "run_id: aaaaaaaaaaaaaaaa\nrole: \n\n",
+                "{separator:?}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
