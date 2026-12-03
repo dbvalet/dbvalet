@@ -732,12 +732,15 @@ fn copy_with_role_label(
     stream_terminal_safe(io::Cursor::new(header).chain(body), path, writer)
 }
 
-/// How a role read back from a run log is shown, outside the v0.1.0 list: a role that looks
-/// like a URI, by its `//` or `@` even with its `://` damaged, is a pasted connection string,
-/// hidden whole because the redactor can miss a password in it; any other through
-/// [`role_label`].
+/// How a role read back from a run log is shown, outside the v0.1.0 list: a role holding
+/// `://`, or a `:` before an `@` as in `user:password@host` even with its `://` damaged, is a
+/// pasted connection string, hidden whole because the redactor can miss a password in it; any
+/// other through [`role_label`].
 fn shown_role(role: &str) -> String {
-    if role.contains("//") || role.contains('@') {
+    let userinfo = role
+        .find(':')
+        .is_some_and(|colon| role[colon..].contains('@'));
+    if role.contains("://") || userinfo {
         REDACTED_SECRET.to_owned()
     } else {
         role_label(role)
@@ -807,6 +810,7 @@ fn written_by_dbvalet(line: &[u8]) -> bool {
     !line.starts_with(b"database: ")
         || std::str::from_utf8(value).is_ok_and(|value| {
             let alias = value.strip_suffix('\n').unwrap_or(value);
+            let alias = alias.strip_suffix('\r').unwrap_or(alias);
             alias.parse::<DatabaseAlias>().is_ok()
         })
 }
@@ -2323,6 +2327,34 @@ mod tests {
             assert_eq!(String::from_utf8(last).unwrap(), expected, "{role:?}");
             assert_eq!(String::from_utf8(by_id).unwrap(), expected, "{role:?}");
             assert_eq!(newest.summary.role_shown(), "[REDACTED]", "{role:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_role_with_an_at_sign_or_slashes_but_no_password_and_a_crlf_alias_are_shown_as_written() {
+        for role in ["reader@example.test", "ops//reader"] {
+            let dir = temp_runs_dir("role-at-sign-or-slashes");
+            fs::create_dir_all(&dir).unwrap();
+            let log = format!(
+                "run_id: aaaaaaaaaaaaaaaa\ndatabase: app\r\nrole: {role}\nsql_log: enabled\n\n"
+            );
+            fs::write(
+                dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
+                &log,
+            )
+            .unwrap();
+
+            let mut last = Vec::new();
+            copy_newest_to_in(&dir, &mut last).unwrap();
+            let mut by_id = Vec::new();
+            copy_to_in(&dir, "aaaaaaaaaaaaaaaa", &mut by_id).unwrap();
+            let newest = read_newest_in(&dir).unwrap().unwrap();
+
+            let expected = log.replace('\r', "\\u{d}");
+            assert_eq!(String::from_utf8(last).unwrap(), expected, "{role:?}");
+            assert_eq!(String::from_utf8(by_id).unwrap(), expected, "{role:?}");
+            assert_eq!(newest.summary.role_shown(), role);
             let _ = fs::remove_dir_all(&dir);
         }
     }
