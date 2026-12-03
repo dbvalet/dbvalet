@@ -1568,6 +1568,137 @@ mod tests {
     }
 
     #[test]
+    fn a_uri_password_value_with_libpq_value_characters_is_redacted_whole_in_headers() {
+        let secrets = sample_secrets();
+        let cases = [
+            (
+                "postgresql://u@h/db?password=abc,synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc,synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc;synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc;synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc)synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc)synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc\"synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc\"synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=abc#synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?password=abc#synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?password=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?password=ab synthetic-tail-ws",
+                "psql 'postgresql://u@h/db?password=[REDACTED]'",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc;synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc)synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc\"synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h1",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc#synthetic-tail-h2', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=ab synthetic-tail-ws",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord=abc''synthetic-tail-h3",
+                "psql 'postgresql://u@h/db?pass%77ord=[REDACTED]'",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc''synthetic-tail-h4', 'SELECT 1')",
+                "psql \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "postgresql://u@h:5432?pass%77ord=abc@synthetic-tail",
+                "psql postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u@h:5432?password=abc@synthetic-tail",
+                "psql postgresql://u@h:[REDACTED]",
+            ),
+            (
+                "postgresql://u:p@synthetic-tail?x@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+            (
+                "postgresql://u:pw?pass%77ord=x@synthetic-tail/db",
+                "psql postgresql://u:[REDACTED]",
+            ),
+            (
+                "postgresql://u@h/db?pass%77ord =abc,synthetic-tail&sslmode=require",
+                "psql 'postgresql://u@h/db?pass%77ord =[REDACTED]&sslmode=require'",
+            ),
+            (
+                "postgresql://u@h/db? pass%77ord=abc,synthetic-tail",
+                "psql 'postgresql://u@h/db? pass%77ord=[REDACTED]'",
+            ),
+        ];
+        for (arg, expected) in cases {
+            let cmd = vec![OsString::from("psql"), OsString::from(arg)];
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {arg}");
+        }
+    }
+
+    #[test]
     fn unicode_line_separators_and_direction_overrides_are_escaped_in_logs_and_output() {
         let dir = temp_runs_dir("unicode-display");
         let header = sample_header(
