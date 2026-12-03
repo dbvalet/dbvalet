@@ -4,6 +4,7 @@
 //! the grants and `dbvalet.toml` are written in turn, each safe to write again, so running
 //! `setup` once more picks up where a failed or cancelled run stopped.
 
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -13,7 +14,7 @@ use nix::sys::termios::{self, LocalFlags, SetArg, SpecialCharacterIndices, Termi
 use secrecy::SecretString;
 
 use crate::DatabaseAlias;
-use crate::config::{self, ConfigError};
+use crate::config::{self, ConfigError, RoleGrant};
 use crate::endpoint::{Endpoint, EndpointError, Tls, TrustRoot};
 use crate::keychain::{self, AdminLogin, KeychainError};
 use crate::source::direct::{self, InitError};
@@ -308,22 +309,14 @@ async fn check_and_print(
     let checks = direct::doctor(alias, allow_plaintext, &roles).await;
     let mut out = ui::format_doctor(alias, &checks, started.elapsed(), stdout_mode);
     let all_passed = checks.iter().all(|check| check.passed);
-    // `dbvalet run` uses the role `reader` unless told otherwise, so name another read-only one.
-    let role = if roles.contains_key("reader") {
-        Some(None)
-    } else {
-        roles
-            .iter()
-            .find(|(_, grant)| grant.read_only)
-            .map(|(name, _)| Some(name.as_str()))
-    };
-    match role {
+    match role_to_name(&roles) {
         Some(role) if all_passed => out.push_str(&format!(
             "\nReady. Start an agent with:\n  {}\n",
             run_command(alias, config.databases.len(), role, allow_plaintext)
         )),
         None if policy.is_some() => out.push_str(&format!(
-            "\n{} gives `{alias}` no read-only role: add one before `dbvalet run`.\n",
+            "\n{} gives `{alias}` no read-only role named with only letters, digits, `_` or `-`: \
+             add one before `dbvalet run`.\n",
             config::FILE_NAME
         )),
         _ => {}
@@ -337,6 +330,25 @@ async fn check_and_print(
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The role the run line should name: `Some(None)` when `reader` exists, since `dbvalet run`
+/// uses it unless told otherwise, else the first other read-only role. The name comes from a
+/// repository's file and is printed as a command to copy, so only plain names qualify.
+fn role_to_name(roles: &BTreeMap<String, RoleGrant>) -> Option<Option<&str>> {
+    if roles.get("reader").is_some_and(|grant| grant.read_only) {
+        return Some(None);
+    }
+    roles
+        .iter()
+        .find(|(name, grant)| {
+            grant.read_only
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
+        .map(|(name, _)| Some(name.as_str()))
 }
 
 /// The `dbvalet run` line for `alias`, naming it only when `dbvalet.toml` lists others too.
@@ -511,6 +523,30 @@ mod tests {
             run_command(&app, 1, Some("readonly"), false),
             "dbvalet run --role readonly -- claude"
         );
+    }
+
+    #[test]
+    fn only_a_plain_read_only_role_name_reaches_the_run_command() {
+        let grant = |read_only| RoleGrant {
+            member_of: "dbvalet_reader".to_owned(),
+            read_only,
+        };
+        let roles = |names: &[(&str, bool)]| {
+            names
+                .iter()
+                .map(|&(name, read_only)| (name.to_owned(), grant(read_only)))
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        assert_eq!(role_to_name(&roles(&[("reader", true)])), Some(None));
+        assert_eq!(
+            role_to_name(&roles(&[("writer", false), ("ro_2-x", true)])),
+            Some(Some("ro_2-x"))
+        );
+        assert_eq!(role_to_name(&roles(&[("x\x1b]0;owned\x07", true)])), None);
+        assert_eq!(role_to_name(&roles(&[("x; rm -rf ~", true)])), None);
+        assert_eq!(role_to_name(&roles(&[("", true)])), None);
+        assert_eq!(role_to_name(&roles(&[("writer", false)])), None);
     }
 
     #[test]
