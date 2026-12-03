@@ -1713,6 +1713,90 @@ mod tests {
     }
 
     #[test]
+    fn a_password_hidden_by_escapes_continuations_or_userinfo_whitespace_is_redacted_in_headers() {
+        let secrets = sample_secrets();
+        let cases = [
+            (
+                "SELECT dblink(E'postgresql://u@h/db?pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'postgresql\\x3a//u:synthetic-pw@h', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\167ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink('host=h pass'\n'word=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass'\n'\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'x'); -- password",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass!0077ord=synthetic-pw' UESCAPE '!', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,'\n'synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "SELECT dblink('postgresql://u:abc synthetic-tail@h/db', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u:[REDACTED]@h/db', 'SELECT 1')\"",
+            ),
+            (
+                "SELECT dblink('postgresql://u:abc\u{a0}synthetic-tail@h/db', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u:[REDACTED]@h/db', 'SELECT 1')\"",
+            ),
+            (
+                "SELECT 'http://x' AS a, 'b@c'",
+                "psql -c \"SELECT 'http://x' AS a, 'b@c'\"",
+            ),
+            (
+                "SELECT E'tab\\there', 'http://x:1' AS a, 'b@c'",
+                "psql -c \"SELECT E'tab\\\\there', 'http://x:[REDACTED]@c'\"",
+            ),
+        ];
+        for (arg, expected) in cases {
+            let cmd = vec![
+                OsString::from("psql"),
+                OsString::from("-c"),
+                OsString::from(arg),
+            ];
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {arg}");
+        }
+        for (uri, expected) in [
+            (
+                "postgresql://u:abc synthetic-tail@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+            (
+                "postgresql://u:abc\u{a0}synthetic-tail@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+        ] {
+            let cmd = vec![OsString::from("psql"), OsString::from(uri)];
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {uri}");
+        }
+    }
+
+    #[test]
     fn unicode_line_separators_and_direction_overrides_are_escaped_in_logs_and_output() {
         let dir = temp_runs_dir("unicode-display");
         let header = sample_header(
