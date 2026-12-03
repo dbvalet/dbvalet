@@ -758,9 +758,14 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, boo
             return Ok((header, true));
         }
         let cut_short = !line.ends_with(b"\n");
-        if let Some(rest) = line.strip_prefix(b"role:") {
-            let role = rest
-                .strip_prefix(b" ")
+        // A role line spaced or cased unlike the writer's is still a role, shown blank.
+        let is_role = line
+            .iter()
+            .position(|&byte| byte == b':')
+            .is_some_and(|colon| line[..colon].trim_ascii().eq_ignore_ascii_case(b"role"));
+        if is_role {
+            let role = line
+                .strip_prefix(b"role: ")
                 .and_then(|value| value.strip_suffix(b"\n"))
                 .map(std::str::from_utf8);
             let shown = match role {
@@ -2195,13 +2200,22 @@ mod tests {
     }
 
     #[test]
-    fn a_v0_1_0_role_whose_separator_is_damaged_is_shown_blank() {
-        for separator in [&b"\xff"[..], b"\t", b""] {
+    fn a_v0_1_0_role_line_not_written_exactly_role_colon_space_is_shown_blank() {
+        let prefixes: [&[u8]; 7] = [
+            b"role:\xff",
+            b"role:\t",
+            b"role:",
+            b"role : ",
+            b" role: ",
+            b"\trole\t: ",
+            b"ROLE: ",
+        ];
+        for prefix in prefixes {
             let dir = temp_runs_dir("legacy-role-damaged-separator");
             fs::create_dir_all(&dir).unwrap();
             let log = [
-                &b"run_id: aaaaaaaaaaaaaaaa\nrole:"[..],
-                separator,
+                &b"run_id: aaaaaaaaaaaaaaaa\n"[..],
+                prefix,
                 b"postgresql://u:pw-separator-29@db/app\n\n",
             ]
             .concat();
@@ -2217,7 +2231,7 @@ mod tests {
             assert_eq!(
                 String::from_utf8(shown).unwrap(),
                 "run_id: aaaaaaaaaaaaaaaa\nrole: \n\n",
-                "{separator:?}"
+                "{prefix:?}"
             );
             let _ = fs::remove_dir_all(&dir);
         }
