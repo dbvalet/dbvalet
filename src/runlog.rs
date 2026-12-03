@@ -1072,9 +1072,23 @@ pub(crate) fn role_label(role: &str) -> String {
     redacted
 }
 
+/// A name from a database or a config file, on one line with its control characters escaped.
+/// Backslashes and line breaks are escaped too, so two different names never look the same.
+pub(crate) fn name_label(name: &str) -> String {
+    let mut visible = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\\' => visible.push_str("\\\\"),
+            '\n' | '\r' | '\t' => visible.extend(ch.escape_unicode()),
+            ch => visible.push(ch),
+        }
+    }
+    sanitize_single_line(&visible)
+}
+
 /// Returns whether a character can forge lines, inject terminal escapes, or reorder
 /// displayed text in a terminal or editor.
-fn needs_terminal_escape(ch: char) -> bool {
+pub(crate) fn needs_terminal_escape(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -1090,7 +1104,7 @@ fn needs_terminal_escape(ch: char) -> bool {
 
 /// Replaces newlines and tabs with spaces and escapes control, Unicode line-separator, and
 /// bidirectional formatting characters so an entry stays on one safe terminal line.
-fn sanitize_single_line(text: &str) -> String {
+pub(crate) fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut prev_space = false;

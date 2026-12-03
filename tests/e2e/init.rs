@@ -34,7 +34,7 @@ fn admin_with_own_database(name: &str, attributes: &str) -> PathBuf {
 /// Like [`admin_with_own_database`] for a CREATEROLE admin. Another test's superuser may already
 /// have created dbvalet_reader, and on 16+ only a superuser or a holder of ADMIN OPTION can then
 /// give this admin ADMIN on it, so it gets that alone here and init must add INHERIT and SET.
-fn createrole_admin_with_own_database(name: &str) -> PathBuf {
+pub(crate) fn createrole_admin_with_own_database(name: &str) -> PathBuf {
     let dir = admin_with_own_database(name, "CREATEROLE");
     create_reader_group();
     if server_version_num() >= 160000 {
@@ -46,7 +46,7 @@ fn createrole_admin_with_own_database(name: &str) -> PathBuf {
 }
 
 /// Runs `sql` as the admin `name` in its own database.
-fn admin_sql(name: &str, sql: &str) {
+pub(crate) fn admin_sql(name: &str, sql: &str) {
     let url = format!("postgresql://{name}:pw-{name}@localhost:5432/{name}");
     runtime().block_on(async {
         let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
@@ -58,7 +58,7 @@ fn admin_sql(name: &str, sql: &str) {
 }
 
 /// One text value from a superuser query in the database `name`.
-fn superuser_text_in(name: &str, sql: &str) -> String {
+pub(crate) fn superuser_text_in(name: &str, sql: &str) -> String {
     let url = format!("postgresql://postgres:e2e-throwaway@localhost:5432/{name}");
     runtime().block_on(async {
         let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
@@ -83,7 +83,7 @@ fn init_in(dir: &Path, alias: &str, schemas: &[&str]) -> Output {
 /// Everything `init` can change, run in a test's database: dbvalet_reader, the membership in it
 /// of the admin (named like its database), and the privileges on the database, its schemas,
 /// tables and defaults.
-const GRANTS_SNAPSHOT: &str = "
+pub(crate) const GRANTS_SNAPSHOT: &str = "
     SELECT concat_ws(E'\\n',
         (SELECT count(*) FROM pg_roles WHERE rolname = 'dbvalet_reader'),
         (SELECT string_agg(to_jsonb(m)::text, ',' ORDER BY m.grantor::regrole::text)

@@ -56,6 +56,12 @@ pub enum ConfigError {
     },
     #[error("{} isn't valid: {message}", path.display())]
     Invalid { path: PathBuf, message: String },
+    #[error("couldn't write {}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Loads the nearest `dbvalet.toml`, looking in `start` and then each directory above it.
@@ -117,6 +123,75 @@ pub fn create(path: &Path, text: &str) -> io::Result<()> {
         .and_then(|()| std::fs::hard_link(&draft, path));
     let _ = std::fs::remove_file(&draft);
     created
+}
+
+/// What adding `entry` for `alias` to a `dbvalet.toml` holding `existing` takes: `None` when the
+/// file lists the alias already, otherwise the text to append. Refuses when the file, or the
+/// file with the text appended, isn't valid.
+pub fn text_to_append(
+    existing: &str,
+    alias: &DatabaseAlias,
+    entry: &str,
+) -> Result<Option<String>, String> {
+    // Read untyped, so a file with no database yet, empty or only comments, can gain its first.
+    let table: toml::Table = existing
+        .parse()
+        .map_err(|err: toml::de::Error| omit_quoted_values(err.message()))?;
+    if table
+        .get("databases")
+        .and_then(|databases| databases.get(alias.as_str()))
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let separator = match existing {
+        "" => "",
+        text if text.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    let appended = format!("{separator}{entry}");
+    parse(&format!("{existing}{appended}"))?;
+    Ok(Some(appended))
+}
+
+/// Appends `entry` for `alias` to the file at `path` unless it lists the alias by now. Returns
+/// whether it appended.
+pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<bool, ConfigError> {
+    let read_failed = |source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(|source| ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        })?;
+    // Two setups appending at once take turns, and the second sees the first's entry.
+    file.lock().map_err(read_failed)?;
+    let mut existing = String::new();
+    io::Read::read_to_string(&mut file, &mut existing).map_err(read_failed)?;
+    let appended =
+        text_to_append(&existing, alias, entry).map_err(|message| ConfigError::Invalid {
+            path: path.to_owned(),
+            message,
+        })?;
+    let Some(appended) = appended else {
+        return Ok(false);
+    };
+    // shortcut: a process killed during this one write_all (SIGKILL, or SIGXFSZ past a file-size
+    // limit) can leave part of the entry behind; staging a sibling file and renaming would not.
+    if let Err(source) = io::Write::write_all(&mut file, appended.as_bytes()) {
+        // A part-written entry would leave the file invalid, so cut it back off.
+        let _ = file.set_len(existing.len() as u64);
+        return Err(ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    Ok(true)
 }
 
 fn parse(text: &str) -> Result<Config, String> {
@@ -279,6 +354,125 @@ mod tests {
             "# a backup the leftover draft still links to\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appending_to_a_file_with_comments_adds_a_blank_line_and_the_entry_after_every_byte() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "# Databases this repo uses.\n\
+                        [databases.other] # staging\n\
+                        \n\
+                        [databases.other.roles]\n\
+                        reader = { member_of = \"dbvalet_reader\", read_only = true } # keep\n";
+
+        let appended = text_to_append(existing, &app, &reader_entry(&app))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            appended,
+            "\n[databases.app]\n\
+             max_ttl_minutes = 480\n\
+             \n\
+             [databases.app.roles]\n\
+             reader = { member_of = \"dbvalet_reader\", read_only = true }\n"
+        );
+        let config = parse(&format!("{existing}{appended}")).unwrap();
+        let other: DatabaseAlias = "other".parse().unwrap();
+        assert!(config.databases.contains_key(&other));
+        assert!(config.databases.contains_key(&app));
+    }
+
+    #[test]
+    fn appending_to_a_file_without_a_final_newline_ends_its_last_line_first() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "[databases.other.roles]\n\
+                        reader = { member_of = \"dbvalet_reader\", read_only = true }";
+
+        let appended = text_to_append(existing, &app, &reader_entry(&app))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(appended, format!("\n\n{}", reader_entry(&app)));
+    }
+
+    #[test]
+    fn a_file_that_already_lists_the_alias_gets_nothing_appended() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "[databases.app.roles]\n\
+                        writer = { member_of = \"app_writer\", read_only = false }\n";
+
+        assert_eq!(
+            text_to_append(existing, &app, &reader_entry(&app)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn an_empty_or_comment_only_file_gets_the_entry() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        assert_eq!(
+            text_to_append("", &app, &reader_entry(&app)),
+            Ok(Some(reader_entry(&app)))
+        );
+        assert_eq!(
+            text_to_append("# Databases go here.\n", &app, &reader_entry(&app)),
+            Ok(Some(format!("\n{}", reader_entry(&app))))
+        );
+    }
+
+    #[test]
+    fn appending_an_entry_writes_it_after_the_files_comments() {
+        let dir = std::env::temp_dir().join(format!("dbvalet-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, "# hand-written\n").unwrap();
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        let appended = append_entry(&path, &app, &reader_entry(&app)).unwrap();
+
+        assert!(appended);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("# hand-written\n\n{}", reader_entry(&app))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appending_an_entry_the_file_gained_meanwhile_leaves_the_file_unchanged() {
+        let dir = std::env::temp_dir().join(format!("dbvalet-gained-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let app: DatabaseAlias = "app".parse().unwrap();
+        std::fs::write(&path, reader_entry(&app)).unwrap();
+
+        let appended = append_entry(&path, &app, &reader_entry(&app)).unwrap();
+
+        assert!(!appended);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), reader_entry(&app));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_file_gets_nothing_appended() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        let err = text_to_append("[databases.other\n", &app, &reader_entry(&app)).unwrap_err();
+
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_would_break_the_file_is_refused() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let existing = "databases = { other = { roles = { reader = \
+                        { member_of = \"dbvalet_reader\", read_only = true } } } }\n";
+
+        let err = text_to_append(existing, &app, &reader_entry(&app)).unwrap_err();
+
+        assert!(!err.is_empty());
     }
 
     #[test]

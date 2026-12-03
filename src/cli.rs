@@ -19,6 +19,7 @@ use crate::ledger::LedgerError;
 use crate::policy::{self, PolicyError};
 use crate::run::{self, RunError, RunOptions};
 use crate::runlog::{self, RunLogError};
+use crate::setup::{self, SetupError};
 use crate::signals::WaitOutcome;
 use crate::source::CredentialSource;
 use crate::source::direct::{self, DirectSource};
@@ -114,6 +115,17 @@ enum Command {
     Completions {
         #[arg(value_parser = CompletionShellParser)]
         shell: CompletionShell,
+    },
+    /// Walk through login, init and doctor for a database, with questions on the terminal.
+    ///
+    /// Safe to run again: it offers to reuse the stored login and leaves an entry already in
+    /// dbvalet.toml as it is.
+    Setup {
+        /// The database's alias. Asked for when omitted.
+        alias: Option<DatabaseAlias>,
+        /// Connect without TLS. Allowed only for a database on localhost.
+        #[arg(long)]
+        allow_plaintext: bool,
     },
     /// Drop the temporary logins that killed runs left behind.
     ///
@@ -212,6 +224,8 @@ pub enum CliError {
     SerializeJson(#[from] serde_json::Error),
     #[error("no database chosen")]
     PickDatabase(#[source] io::Error),
+    #[error(transparent)]
+    Setup(#[from] SetupError),
 }
 
 pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
@@ -421,6 +435,10 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             write_stdout(&mut io::stdout().lock(), &script)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Setup {
+            alias,
+            allow_plaintext,
+        } => Ok(setup::run(alias, allow_plaintext, stdout_mode, stderr_mode).await?),
         Command::Gc {
             allow_plaintext,
             json,

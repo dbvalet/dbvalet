@@ -16,6 +16,7 @@ pub mod policy;
 pub mod proxy;
 pub mod run;
 pub mod runlog;
+pub mod setup;
 pub mod signals;
 pub mod source;
 pub mod status;

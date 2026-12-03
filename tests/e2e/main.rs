@@ -17,6 +17,7 @@ mod protocol;
 mod role_default;
 mod run_log;
 mod run_proxy;
+mod setup;
 mod signals;
 mod status;
 mod support;

@@ -5,10 +5,11 @@ use tokio_postgres::Transaction;
 use super::doctor::{create_role_check, read_rights};
 use super::{
     CREATEROLE_SELF_GRANT_VERSION_NUM, GroupRoleStatus, SourceError, check_mint_prerequisites,
-    connect, describe_sql_error, inspect_group_role, quote_ident,
+    connect, describe_sql_error, inspect_group_role, quote_ident, sql_ident,
 };
 use crate::DatabaseAlias;
 use crate::keychain::AdminLogin;
+use crate::runlog::{name_label, sanitize_single_line};
 
 /// A concurrent `init` may create the role between the check and the create, so a duplicate
 /// counts as success. The admin's membership comes from `createrole_self_grant` on 16+.
@@ -239,7 +240,7 @@ async fn grant_reader_to_admin(
     Err(InitError::AdminLacksRights {
         user: user.to_owned(),
         missing: missing.join(", "),
-        fix: format!("GRANT dbvalet_reader TO {} {options}", quote_ident(user)),
+        fix: format!("GRANT dbvalet_reader TO {} {options}", sql_ident(user)),
     })
 }
 
@@ -296,9 +297,10 @@ async fn check_reach(
         .map_err(sql_failed)?
         .get(0);
     if !can_connect {
+        // Escaped for the terminal: any role that can create a database or schema names it.
         return Err(InitError::DatabaseNotGranted {
-            database: database.to_owned(),
-            quoted: quote_ident(database),
+            database: name_label(database),
+            quoted: sql_ident(database),
         });
     }
     let mut unreadable_tables = Vec::new();
@@ -320,8 +322,8 @@ async fn check_reach(
         let (usage, unreadable): (bool, i64) = (row.get(0), row.get(1));
         if !usage {
             return Err(InitError::SchemaNotGranted {
-                schema: schema.clone(),
-                quoted: quote_ident(schema),
+                schema: name_label(schema),
+                quoted: sql_ident(schema),
             });
         }
         if unreadable > 0 {
@@ -331,9 +333,37 @@ async fn check_reach(
     Ok(unreadable_tables)
 }
 
+/// The schemas of the admin's database that `init` may grant on, by name.
+pub async fn list_schemas(
+    alias: &DatabaseAlias,
+    admin: &AdminLogin,
+) -> Result<Vec<String>, InitError> {
+    let client = connect(alias, admin)
+        .await
+        .map_err(|reason| InitError::Connect {
+            alias: alias.clone(),
+            reason,
+        })?;
+    let rows = client
+        .query(
+            "SELECT schema_name::text FROM information_schema.schemata ORDER BY 1",
+            &[],
+        )
+        .await
+        .map_err(sql_failed)?;
+    Ok(user_schemas(rows.iter().map(|row| row.get(0)).collect()))
+}
+
+/// Leaves out PostgreSQL's own schemas: `pg_catalog`, `pg_toast`, `pg_temp_*` and the rest.
+fn user_schemas(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|name| name != "information_schema" && !name.starts_with("pg_"));
+    names
+}
+
 fn sql_failed(err: tokio_postgres::Error) -> InitError {
+    // The server's message can quote a schema's name.
     InitError::Sql {
-        reason: describe_sql_error(&err),
+        reason: sanitize_single_line(&describe_sql_error(&err)),
     }
 }
 
@@ -380,6 +410,25 @@ mod tests {
             set: true,
         };
         assert!(rights.missing().is_empty());
+    }
+
+    #[test]
+    fn postgres_own_schemas_are_left_out_of_the_user_schemas() {
+        let names = [
+            "information_schema",
+            "pg_catalog",
+            "pg_temp_3",
+            "pg_toast",
+            "pg_toast_temp_3",
+            "analytics",
+            "public",
+            "PG_upper",
+            "my_pg_stuff",
+        ];
+
+        let schemas = user_schemas(names.map(str::to_owned).to_vec());
+
+        assert_eq!(schemas, ["analytics", "public", "PG_upper", "my_pg_stuff"]);
     }
 
     #[test]
