@@ -56,6 +56,12 @@ pub enum ConfigError {
     },
     #[error("{} isn't valid: {message}", path.display())]
     Invalid { path: PathBuf, message: String },
+    #[error("couldn't write {}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Loads the nearest `dbvalet.toml`, looking in `start` and then each directory above it.
@@ -127,7 +133,15 @@ pub fn text_to_append(
     alias: &DatabaseAlias,
     entry: &str,
 ) -> Result<Option<String>, String> {
-    if parse(existing)?.databases.contains_key(alias) {
+    // Read untyped, so a file with no database yet, empty or only comments, can gain its first.
+    let table: toml::Table = existing
+        .parse()
+        .map_err(|err: toml::de::Error| omit_quoted_values(err.message()))?;
+    if table
+        .get("databases")
+        .and_then(|databases| databases.get(alias.as_str()))
+        .is_some()
+    {
         return Ok(None);
     }
     let separator = match existing {
@@ -140,10 +154,39 @@ pub fn text_to_append(
     Ok(Some(appended))
 }
 
-/// Writes `text` after the end of `path`, leaving every byte already there as it was.
-pub fn append(path: &Path, text: &str) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    io::Write::write_all(&mut file, text.as_bytes())
+/// Appends `entry` for `alias` to the file at `path` unless it lists the alias by now. Returns
+/// whether it appended.
+pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<bool, ConfigError> {
+    let read_failed = |source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(read_failed)?;
+    // Two setups appending at once take turns, and the second sees the first's entry.
+    file.lock().map_err(read_failed)?;
+    let mut existing = String::new();
+    io::Read::read_to_string(&mut file, &mut existing).map_err(read_failed)?;
+    let appended =
+        text_to_append(&existing, alias, entry).map_err(|message| ConfigError::Invalid {
+            path: path.to_owned(),
+            message,
+        })?;
+    let Some(appended) = appended else {
+        return Ok(false);
+    };
+    if let Err(source) = io::Write::write_all(&mut file, appended.as_bytes()) {
+        // A part-written entry would leave the file invalid, so cut it back off.
+        let _ = file.set_len(existing.len() as u64);
+        return Err(ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    Ok(true)
 }
 
 fn parse(text: &str) -> Result<Config, String> {
@@ -358,6 +401,53 @@ mod tests {
             text_to_append(existing, &app, &reader_entry(&app)),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn an_empty_or_comment_only_file_gets_the_entry() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        assert_eq!(
+            text_to_append("", &app, &reader_entry(&app)),
+            Ok(Some(reader_entry(&app)))
+        );
+        assert_eq!(
+            text_to_append("# Databases go here.\n", &app, &reader_entry(&app)),
+            Ok(Some(format!("\n{}", reader_entry(&app))))
+        );
+    }
+
+    #[test]
+    fn appending_an_entry_writes_it_after_the_files_comments() {
+        let dir = std::env::temp_dir().join(format!("dbvalet-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, "# hand-written\n").unwrap();
+        let app: DatabaseAlias = "app".parse().unwrap();
+
+        let appended = append_entry(&path, &app, &reader_entry(&app)).unwrap();
+
+        assert!(appended);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("# hand-written\n\n{}", reader_entry(&app))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appending_an_entry_the_file_gained_meanwhile_leaves_the_file_unchanged() {
+        let dir = std::env::temp_dir().join(format!("dbvalet-gained-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let app: DatabaseAlias = "app".parse().unwrap();
+        std::fs::write(&path, reader_entry(&app)).unwrap();
+
+        let appended = append_entry(&path, &app, &reader_entry(&app)).unwrap();
+
+        assert!(!appended);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), reader_entry(&app));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

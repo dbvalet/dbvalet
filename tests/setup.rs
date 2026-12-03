@@ -28,14 +28,16 @@ struct SetupRun {
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
-/// step, waits until the terminal shows its text, then types its keys.
-fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
+/// step, waits until the terminal shows its text, then types its keys. A terminal that `echoes`
+/// starts as a user's does; otherwise it starts raw, so it never echoes what the test types.
+fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
-    // Raw from the start, so the terminal itself never echoes what the test types.
-    let mut termios = tcgetattr(&pty.slave).unwrap();
-    cfmakeraw(&mut termios);
-    tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+    if !echoes {
+        let mut termios = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut termios);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+    }
     let terminal_stdout = pty.slave.try_clone().unwrap();
     let terminal_stderr = pty.slave.try_clone().unwrap();
     let mut cmd = Command::new(DBVALET);
@@ -173,7 +175,7 @@ fn setup_with_stdout_piped_from_a_terminal_refuses_before_any_prompt() {
 fn escape_at_the_alias_prompt_exits_non_zero_and_writes_nothing() {
     let dir = empty_dir("setup-escape-alias");
 
-    let run = answer_setup(&dir, &[], &[("Alias for this database", ESCAPE)]);
+    let run = answer_setup(&dir, &[], false, &[("Alias for this database", ESCAPE)]);
 
     assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
     assert!(
@@ -192,6 +194,7 @@ fn a_malformed_connection_string_is_refused_at_the_prompt_without_being_shown() 
     let run = answer_setup(
         &dir,
         &["setup-malformed"],
+        false,
         &[
             (
                 "Admin connection string",
@@ -209,4 +212,65 @@ fn a_malformed_connection_string_is_refused_at_the_prompt_without_being_shown() 
     );
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
     assert!(left.is_empty(), "wrote {left:?}");
+}
+
+#[test]
+fn a_connection_string_pasted_into_a_terminal_that_echoes_is_never_shown() {
+    let dir = empty_dir("setup-paste-echo");
+    let paste: &[u8] = b"postgresql://admin:pw-setup-paste-7e2@\r";
+
+    let run = answer_setup(
+        &dir,
+        &["setup-paste"],
+        true,
+        &[
+            ("Admin connection string", paste),
+            ("it names no host", paste),
+            ("more than one `@`", ESCAPE),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(
+        !run.terminal.contains("pw-setup-paste-7e2"),
+        "terminal: {}",
+        run.terminal
+    );
+}
+
+#[test]
+fn setup_with_stderr_redirected_refuses_before_any_prompt_and_names_the_scriptable_commands() {
+    let dir = empty_dir("setup-redirected-stderr");
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let terminal_stdout = pty.slave.try_clone().unwrap();
+
+    let mut child = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["setup", "app"])
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::from(terminal_stdout))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut shown = Vec::new();
+    // Linux ends this read with EIO, not EOF, once the child has closed the terminal.
+    let _ = std::fs::File::from(pty.master).read_to_end(&mut shown);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+
+    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("needs a terminal"), "stderr: {stderr}");
+    assert!(stderr.contains("dbvalet login app"), "stderr: {stderr}");
+    assert!(
+        shown.is_empty(),
+        "terminal: {}",
+        String::from_utf8_lossy(&shown)
+    );
 }

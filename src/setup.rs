@@ -5,15 +5,16 @@
 //! `setup` once more picks up where a failed or cancelled run stopped.
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use nix::sys::termios::{self, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
 use secrecy::SecretString;
 
 use crate::DatabaseAlias;
 use crate::config::{self, ConfigError};
-use crate::endpoint::{Endpoint, Tls, TrustRoot};
+use crate::endpoint::{Endpoint, EndpointError, Tls, TrustRoot};
 use crate::keychain::{self, AdminLogin, KeychainError};
 use crate::source::direct::{self, InitError};
 use crate::ui::{self, StyleMode};
@@ -39,12 +40,11 @@ pub enum SetupError {
     NoSchemas { database: String },
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("couldn't write {}", path.display())]
-    WriteConfig {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(
+        "an admin login for `{alias}` was stored while setup asked its questions: run \
+         `dbvalet setup {alias}` again to reuse or replace it"
+    )]
+    StoredMeanwhile { alias: DatabaseAlias },
     #[error("couldn't read the current directory")]
     CurrentDirectory(#[source] io::Error),
     #[error("couldn't write to stdout")]
@@ -59,7 +59,8 @@ pub async fn run(
     stdout_mode: StyleMode,
     stderr_mode: StyleMode,
 ) -> Result<ExitCode, SetupError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // cliclack asks on stderr, and doctor's report goes to stdout.
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
         return Err(SetupError::NotATerminal {
             alias: alias.map_or_else(|| "<alias>".to_owned(), |alias| alias.to_string()),
         });
@@ -75,7 +76,8 @@ pub async fn run(
         Some(alias) => alias,
         None => ask_alias()?,
     };
-    let new_login = if keychain::contains(&alias)? && !ask_replace(&alias)? {
+    let stored_before = keychain::contains(&alias)?;
+    let new_login = if stored_before && !ask_replace(&alias)? {
         None
     } else {
         Some(ask_connection_string(&alias, allow_plaintext)?)
@@ -90,6 +92,10 @@ pub async fn run(
     let schemas = ask_schemas(&alias, &admin).await?;
 
     if let Some(connection_string) = new_login {
+        // Only a login the user chose to replace may be overwritten.
+        if !stored_before && keychain::contains(&alias)? {
+            return Err(SetupError::StoredMeanwhile { alias });
+        }
         keychain::store(&alias, connection_string)?;
         cliclack::log::success(format!(
             "Stored the admin login for `{alias}` in the keychain"
@@ -135,8 +141,8 @@ fn ask_connection_string(
     allow_plaintext: bool,
 ) -> Result<SecretString, SetupError> {
     let checked_alias = alias.clone();
+    let _echo_off = EchoOff::start().map_err(SetupError::Prompt)?;
     cliclack::password("Admin connection string")
-        // Each problem is a fixed phrase that never quotes the input.
         .validate(move |input: &String| {
             keychain::check(
                 &checked_alias,
@@ -144,10 +150,50 @@ fn ask_connection_string(
                 allow_plaintext,
             )
             .map(drop)
+            .map_err(|err| connection_string_problem(&err))
         })
         .interact()
         .map(SecretString::from)
         .map_err(prompt_failed)
+}
+
+/// What's wrong with a typed connection string, in fixed words that never quote any of it.
+fn connection_string_problem(err: &KeychainError) -> String {
+    match err {
+        KeychainError::BadConnectionString { problem, .. } => {
+            format!("this can't be used: {problem}")
+        }
+        KeychainError::Endpoint(EndpointError::PlaintextNotLoopback { .. }) => {
+            "--allow-plaintext works only for a database on localhost".to_owned()
+        }
+        KeychainError::TrustRoot(_) => "its sslrootcert file can't be used".to_owned(),
+        _ => "this connection string can't be used".to_owned(),
+    }
+}
+
+/// Keeps the terminal from echoing, buffering lines or turning Ctrl-C into a signal until
+/// dropped. Between cliclack's key reads the terminal is back in this mode, so a paste landing
+/// then is neither shown in full nor held back a line at a time, and Ctrl-C still cancels.
+struct EchoOff(Termios);
+
+impl EchoOff {
+    fn start() -> io::Result<Self> {
+        let saved = termios::tcgetattr(io::stdin())?;
+        let mut quiet = saved.clone();
+        quiet
+            .local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ICANON | LocalFlags::ISIG);
+        quiet.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+        quiet.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &quiet)?;
+        Ok(Self(saved))
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0);
+    }
 }
 
 async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<String>, SetupError> {
@@ -196,7 +242,7 @@ fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
     let entry = config::reader_entry(alias);
     let Some(path) = config::find(cwd) else {
         let path = cwd.join(config::FILE_NAME);
-        config::create(&path, &entry).map_err(|source| SetupError::WriteConfig {
+        config::create(&path, &entry).map_err(|source| ConfigError::Write {
             path: path.clone(),
             source,
         })?;
@@ -213,7 +259,7 @@ fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
             message,
         }
     })?;
-    let Some(appended) = appended else {
+    if appended.is_none() {
         return cliclack::log::info(format!(
             "{} already lists `{alias}`, so setup leaves it as it is",
             path.display()
@@ -236,10 +282,13 @@ fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupError> {
         ))
         .map_err(prompt_failed);
     }
-    config::append(&path, &appended).map_err(|source| SetupError::WriteConfig {
-        path: path.clone(),
-        source,
-    })?;
+    if !config::append_entry(&path, alias, &entry)? {
+        return cliclack::log::info(format!(
+            "{} gained an entry for `{alias}` meanwhile, so setup leaves it as it is",
+            path.display()
+        ))
+        .map_err(prompt_failed);
+    }
     cliclack::log::success(format!("Added `{alias}` to {}", path.display())).map_err(prompt_failed)
 }
 
@@ -259,11 +308,25 @@ async fn check_and_print(
     let checks = direct::doctor(alias, allow_plaintext, &roles).await;
     let mut out = ui::format_doctor(alias, &checks, started.elapsed(), stdout_mode);
     let all_passed = checks.iter().all(|check| check.passed);
-    if all_passed && policy.is_some() {
-        out.push_str(&format!(
+    // `dbvalet run` uses the role `reader` unless told otherwise, so name another read-only one.
+    let role = if roles.contains_key("reader") {
+        Some(None)
+    } else {
+        roles
+            .iter()
+            .find(|(_, grant)| grant.read_only)
+            .map(|(name, _)| Some(name.as_str()))
+    };
+    match role {
+        Some(role) if all_passed => out.push_str(&format!(
             "\nReady. Start an agent with:\n  {}\n",
-            run_command(alias, config.databases.len(), allow_plaintext)
-        ));
+            run_command(alias, config.databases.len(), role, allow_plaintext)
+        )),
+        None if policy.is_some() => out.push_str(&format!(
+            "\n{} gives `{alias}` no read-only role: add one before `dbvalet run`.\n",
+            config::FILE_NAME
+        )),
+        _ => {}
     }
     let mut stdout = io::stdout().lock();
     stdout
@@ -277,18 +340,26 @@ async fn check_and_print(
 }
 
 /// The `dbvalet run` line for `alias`, naming it only when `dbvalet.toml` lists others too.
-fn run_command(alias: &DatabaseAlias, databases: usize, allow_plaintext: bool) -> String {
+fn run_command(
+    alias: &DatabaseAlias,
+    databases: usize,
+    role: Option<&str>,
+    allow_plaintext: bool,
+) -> String {
     let db = if databases > 1 {
         format!(" --db {alias}")
     } else {
         String::new()
     };
+    let role = role
+        .map(|role| format!(" --role {role}"))
+        .unwrap_or_default();
     let plaintext = if allow_plaintext {
         " --allow-plaintext"
     } else {
         ""
     };
-    format!("dbvalet run{db}{plaintext} -- claude")
+    format!("dbvalet run{db}{role}{plaintext} -- claude")
 }
 
 /// What to tell the user about TLS for this kind of host, if anything.
@@ -422,14 +493,23 @@ mod tests {
     #[test]
     fn the_run_command_names_the_database_only_when_the_file_lists_others() {
         let app: DatabaseAlias = "app".parse().unwrap();
-        assert_eq!(run_command(&app, 1, false), "dbvalet run -- claude");
+        assert_eq!(run_command(&app, 1, None, false), "dbvalet run -- claude");
         assert_eq!(
-            run_command(&app, 2, false),
+            run_command(&app, 2, None, false),
             "dbvalet run --db app -- claude"
         );
         assert_eq!(
-            run_command(&app, 1, true),
+            run_command(&app, 1, None, true),
             "dbvalet run --allow-plaintext -- claude"
+        );
+    }
+
+    #[test]
+    fn the_run_command_names_the_role_only_when_it_isnt_reader() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        assert_eq!(
+            run_command(&app, 1, Some("readonly"), false),
+            "dbvalet run --role readonly -- claude"
         );
     }
 
