@@ -90,7 +90,6 @@ pub async fn run<S: CredentialSource>(
         MintOutcome::Interrupted(signal) => return Ok(WaitOutcome::SignalledBeforeSpawn(signal)),
     };
     let login = lease.login().user().to_owned();
-    let run_id = lease.run_id().to_owned();
     let finished = match signals.poll_pending().await {
         Some(signal) => {
             drop(spinner);
@@ -107,7 +106,7 @@ pub async fn run<S: CredentialSource>(
         (options.chrome, &released, &finished)
     {
         let queries = sql_log.as_ref().map(RunLog::statements_written);
-        let receipt = ui::format_run_receipt(&login, queries, started.elapsed(), &run_id, mode);
+        let receipt = ui::format_run_receipt(&login, queries, started.elapsed(), mode);
         let _ = write!(io::stderr(), "{receipt}");
     }
     finished.map(|(outcome, _)| outcome)

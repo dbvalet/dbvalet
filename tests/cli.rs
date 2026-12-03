@@ -886,3 +886,363 @@ fn the_database_picker_is_coloured_unless_color_is_never() {
         plain.terminal
     );
 }
+
+#[test]
+fn completions_for_bash_zsh_and_fish_name_every_subcommand() {
+    for shell in ["bash", "zsh", "fish"] {
+        let output = Command::new(DBVALET)
+            .env(TEST_KEYCHAIN_VAR, "1")
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+
+        let script = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{shell}: {:?}", output.stderr);
+        for subcommand in [
+            "login",
+            "doctor",
+            "init",
+            "run",
+            "log",
+            "gc",
+            "status",
+            "completions",
+        ] {
+            assert!(script.contains(subcommand), "{shell} lacks {subcommand}");
+        }
+    }
+}
+
+#[test]
+fn completions_for_an_unsupported_shell_are_a_usage_error_that_names_the_shells() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .args(["completions", "tcsh"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("the shell must be one of bash, zsh or fish"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn completions_with_something_pasted_in_place_of_the_shell_fail_without_repeating_it() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .args([
+            "completions",
+            "postgresql://admin:pw-pasted-shell-36@db/app",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("pw-pasted-shell-36"), "{stderr}");
+}
+
+/// Two runs: a log v0.1.0 wrote, and a newer one with the pid and proxy port.
+fn state_with_two_runs(name: &str) -> std::path::PathBuf {
+    let state = state_home(name);
+    let runs = state.join("dbvalet").join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("20261202T150837.911779553Z-rmkbybgm3i4tlpln.log"),
+        include_str!("fixtures/v0.1.0-run.log"),
+    )
+    .unwrap();
+    std::fs::write(
+        runs.join("20261203T090000.000000000Z-cccccccccccccccc.log"),
+        "run_id: cccccccccccccccc\n\
+         started_at: 2026-12-03T09:00:00Z\n\
+         database: app\n\
+         role: writer\n\
+         valid_until: 2026-12-03T09:15:00Z\n\
+         max_ttl: 480m\n\
+         sql_log: enabled\n\
+         pid: 4242\n\
+         proxy_port: 54321\n\
+         command: psql -c 'select 1'\n\
+         \n\
+         2026-12-03T09:00:01Z [Q] select 1\n\
+         2026-12-03T09:00:02Z [P] select $1\n",
+    )
+    .unwrap();
+    state
+}
+
+fn log_piped(state: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("XDG_STATE_HOME", state)
+        .arg("log")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn piped_log_output_is_byte_for_byte_what_it_was_before_the_table() {
+    let state = state_with_two_runs("cli-test-log-piped-bytes");
+
+    let list = log_piped(&state, &[]);
+    let one = log_piped(&state, &["rmkbybgm3i4tlpln"]);
+    let list_always = log_piped(&state, &["--color=always"]);
+
+    assert_eq!(
+        String::from_utf8(list.stdout).unwrap(),
+        "2026-12-03T09:00:00Z  cccccccccccccccc  app  writer  psql -c 'select 1'\n\
+         2026-12-02T15:08:37Z  rmkbybgm3i4tlpln  baseline  reader  psql -AtX -c 'SELECT 1'\n"
+    );
+    assert_eq!(
+        String::from_utf8(one.stdout).unwrap(),
+        include_str!("fixtures/v0.1.0-run.log")
+    );
+    assert_eq!(
+        String::from_utf8(list_always.stdout).unwrap(),
+        "2026-12-03T09:00:00Z  cccccccccccccccc  app  writer  psql -c 'select 1'\n\
+         2026-12-02T15:08:37Z  rmkbybgm3i4tlpln  baseline  reader  psql -AtX -c 'SELECT 1'\n"
+    );
+}
+
+#[test]
+fn log_last_prints_the_newest_runs_log() {
+    let state = state_with_two_runs("cli-test-log-last");
+
+    let output = log_piped(&state, &["--last"]);
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.starts_with("run_id: cccccccccccccccc\n"), "{shown}");
+    assert!(
+        shown.ends_with("2026-12-03T09:00:02Z [P] select $1\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn log_last_with_no_runs_says_so_and_exits_zero() {
+    let state = state_home("cli-test-log-last-empty");
+
+    let output = log_piped(&state, &["--last"]);
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "No runs logged yet.\n"
+    );
+}
+
+#[test]
+fn log_last_together_with_a_run_id_is_a_usage_error() {
+    let state = state_with_two_runs("cli-test-log-last-and-id");
+
+    let output = log_piped(&state, &["--last", "cccccccccccccccc"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn log_json_lists_runs_without_styling_even_with_color_always() {
+    let state = state_with_two_runs("cli-test-log-json-list");
+
+    let output = log_piped(&state, &["--json", "--color=always"]);
+
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(!shown.contains('\x1b'), "{shown:?}");
+    let runs: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(runs[0]["run_id"], "cccccccccccccccc");
+    assert_eq!(runs[0]["queries"], 2);
+    assert_eq!(runs[0]["pid"], 4242);
+    assert_eq!(runs[1]["run_id"], "rmkbybgm3i4tlpln");
+    assert_eq!(runs[1]["pid"], serde_json::Value::Null);
+}
+
+#[test]
+fn log_json_for_one_run_and_for_the_last_run_holds_its_statements() {
+    let state = state_with_two_runs("cli-test-log-json-one");
+
+    let one = log_piped(&state, &["--json", "rmkbybgm3i4tlpln"]);
+    let last = log_piped(&state, &["--json", "--last"]);
+
+    let one: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
+    let last: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert_eq!(
+        one["statements"],
+        serde_json::json!([{"at": "2026-12-02T15:08:38Z", "kind": "query", "sql": "SELECT 1"}])
+    );
+    assert_eq!(last["run_id"], "cccccccccccccccc");
+    assert_eq!(last["statements"][1]["kind"], "parse");
+}
+
+#[test]
+fn log_with_something_pasted_in_place_of_a_run_id_fails_without_repeating_it() {
+    let state = state_with_two_runs("cli-test-log-pasted-id");
+
+    for args in [
+        &["postgresql://admin:pw-pasted-log-58@db/app"][..],
+        &["--json", "postgresql://admin:pw-pasted-log-58@db/app"],
+    ] {
+        let output = log_piped(&state, args);
+
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("that isn't a run ID"), "{stderr}");
+        assert!(!stderr.contains("pw-pasted-log-58"), "{stderr}");
+    }
+}
+
+#[test]
+fn log_json_with_no_runs_is_an_empty_list_and_for_the_last_run_null() {
+    let state = state_home("cli-test-log-json-empty");
+
+    let list = log_piped(&state, &["--json"]);
+    let last = log_piped(&state, &["--json", "--last"]);
+
+    assert_eq!(String::from_utf8(list.stdout).unwrap(), "[]\n");
+    assert_eq!(String::from_utf8(last.stdout).unwrap(), "null\n");
+    assert!(list.status.success() && last.status.success());
+}
+
+#[test]
+fn on_a_terminal_log_draws_a_table_and_color_never_or_no_color_keep_it_uncoloured() {
+    let state = state_with_two_runs("cli-test-log-pty-table");
+    let state = state.to_str().unwrap();
+
+    let (styled_status, styled) = run_in_pty(&["log"], &[("XDG_STATE_HOME", state)], None);
+    let (_, never) = run_in_pty(
+        &["--color=never", "log"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+    );
+    let (_, no_color) = run_in_pty(
+        &["log"],
+        &[("XDG_STATE_HOME", state), ("NO_COLOR", "1")],
+        None,
+    );
+
+    assert!(styled_status.success(), "{styled:?}");
+    assert!(has_colour_codes(&styled), "{styled:?}");
+    for plain in [&never, &no_color] {
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        let lines: Vec<&str> = plain
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        // The age column's width depends on the clock, so only what follows it is fixed.
+        assert!(lines[0].starts_with("AGE "), "{plain:?}");
+        assert!(
+            lines[0].ends_with("  RUN ID            DB        ROLE    QUERIES  COMMAND"),
+            "{plain:?}"
+        );
+        assert!(
+            lines[1].contains("  cccccccccccccccc  app       writer  2        psql -c 'select 1'"),
+            "{plain:?}"
+        );
+        assert!(
+            lines[2]
+                .contains("  rmkbybgm3i4tlpln  baseline  reader  1        psql -AtX -c 'SELECT 1'"),
+            "{plain:?}"
+        );
+    }
+}
+
+fn ledger_dir(state: &std::path::Path) -> std::path::PathBuf {
+    let ledger = state.join("dbvalet").join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    ledger
+}
+
+#[test]
+fn status_with_an_empty_ledger_says_nothing_is_running() {
+    let state = state_home("cli-test-status-empty");
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("XDG_STATE_HOME", &state)
+        .arg("status")
+        .output()
+        .unwrap();
+    let json = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("XDG_STATE_HOME", &state)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "No active runs or orphaned logins.\n"
+    );
+    assert_eq!(String::from_utf8(json.stdout).unwrap(), "[]\n");
+}
+
+#[test]
+fn status_shows_a_locked_entry_as_active_and_an_unlocked_one_as_orphaned_and_leaves_both() {
+    let state = state_with_two_runs("cli-test-status-states");
+    let ledger = ledger_dir(&state);
+    let held_path = ledger.join("app.dbvalet_cccccccccccccccc");
+    let orphan_path = ledger.join("baseline.dbvalet_rmkbybgm3i4tlpln");
+    std::fs::write(&held_path, "writable\n").unwrap();
+    std::fs::write(&orphan_path, "read-only\n").unwrap();
+    let held = std::fs::File::open(&held_path).unwrap();
+    held.lock().unwrap();
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("XDG_STATE_HOME", &state)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let entries: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(entries[0]["database"], "app");
+    assert_eq!(entries[0]["state"], "active");
+    assert_eq!(entries[0]["read_only"], serde_json::Value::Null);
+    assert_eq!(entries[0]["run"]["proxy_port"], 54321);
+    assert_eq!(entries[1]["database"], "baseline");
+    assert_eq!(entries[1]["state"], "orphaned");
+    assert_eq!(entries[1]["read_only"], true);
+    assert_eq!(entries[1]["run"]["pid"], serde_json::Value::Null);
+    assert_eq!(std::fs::read_to_string(&held_path).unwrap(), "writable\n");
+    assert_eq!(
+        std::fs::read_to_string(&orphan_path).unwrap(),
+        "read-only\n"
+    );
+    let orphan = std::fs::File::open(&orphan_path).unwrap();
+    assert!(orphan.try_lock().is_ok(), "status kept the orphan's lock");
+}
+
+#[test]
+fn status_lists_an_orphan_without_a_run_log_and_points_at_gc() {
+    let state = state_home("cli-test-status-no-log");
+    std::fs::write(
+        ledger_dir(&state).join("app.dbvalet_dddddddddddddddd"),
+        "read-only\n",
+    )
+    .unwrap();
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env("XDG_STATE_HOME", &state)
+        .arg("status")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "STATE     DB   LOGIN                     ROLE  PROXY  PID  AGE\n\
+         orphaned  app  dbvalet_dddddddddddddddd\n\
+         hint: 1 orphaned login waits for `dbvalet gc`\n"
+    );
+}

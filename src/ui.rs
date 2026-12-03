@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anstyle::{AnsiColor, Color, Effects, Style};
 use clap::ValueEnum;
@@ -12,7 +12,9 @@ use serde::Serialize;
 
 use crate::DatabaseAlias;
 use crate::config;
+use crate::runlog::{self, RunSummary};
 use crate::source::direct::{Check, InitReport};
+use crate::status::{EntryState, StatusEntry};
 
 mod spinner;
 pub(crate) use spinner::Spinner;
@@ -32,6 +34,12 @@ const BOLD: Style = Style::new().effects(Effects::BOLD);
 const MILLIS_PER_SECOND: u128 = 1_000;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3_600;
+const SECONDS_PER_DAY: u64 = 86_400;
+/// The most a free-text column other than the command takes, so the command keeps its room.
+const NAME_COLUMN_WIDTH: usize = 12;
+/// The least a table's last column keeps when the terminal is too narrow for every column.
+const MIN_LAST_COLUMN_WIDTH: usize = 12;
+const COLUMN_GAP: &str = "  ";
 
 /// When to emit ANSI color and box-drawing styling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -633,7 +641,6 @@ pub fn format_run_receipt(
     login: &str,
     queries: Option<u64>,
     elapsed: Duration,
-    run_id: &str,
     mode: StyleMode,
 ) -> String {
     let queries = match queries {
@@ -644,13 +651,213 @@ pub fn format_run_receipt(
     let elapsed = format_duration(elapsed);
     match mode {
         StyleMode::Plain => {
-            format!("╰ dbvalet  dropped {login}{queries} · {elapsed}  (dbvalet log {run_id})\n")
+            format!("╰ dbvalet  dropped {login}{queries} · {elapsed}  (dbvalet log --last)\n")
         }
         StyleMode::Styled => format!(
             "{MUTED}╰{MUTED:#} {BOLD}dbvalet{BOLD:#}  {EMERALD}dropped{EMERALD:#} {login}\
-             {MUTED}{queries} · {elapsed}  (dbvalet log {run_id}){MUTED:#}\n"
+             {MUTED}{queries} · {elapsed}  (dbvalet log --last){MUTED:#}\n"
         ),
     }
+}
+
+/// How long ago a run started, in its largest whole unit (`12s ago`, `4m ago`, `3h ago`,
+/// `2d ago`). Blank when `started_at` isn't a timestamp dbvalet wrote.
+pub fn format_age(started_at: &str, now: SystemTime) -> String {
+    let Some(started) = runlog::parse_started_at(started_at) else {
+        return String::new();
+    };
+    // A clock set back since the run started reads as just started.
+    let secs = now.duration_since(started).unwrap_or_default().as_secs();
+    if secs < SECONDS_PER_MINUTE {
+        format!("{secs}s ago")
+    } else if secs < SECONDS_PER_HOUR {
+        format!("{}m ago", secs / SECONDS_PER_MINUTE)
+    } else if secs < SECONDS_PER_DAY {
+        format!("{}h ago", secs / SECONDS_PER_HOUR)
+    } else {
+        format!("{}d ago", secs / SECONDS_PER_DAY)
+    }
+}
+
+/// Formats `dbvalet log`'s run list as an aligned table for a terminal `columns` wide, cutting
+/// each command short to keep its row on one line.
+pub fn format_run_table(
+    runs: &[RunSummary],
+    now: SystemTime,
+    columns: usize,
+    mode: StyleMode,
+) -> String {
+    let rows: Vec<Vec<Cell>> = runs
+        .iter()
+        .map(|run| {
+            vec![
+                Cell::new(format_age(&run.started_at, now), MUTED),
+                Cell::new(run.run_id.clone(), BOLD),
+                Cell::new(cut_to_name_width(&run.database), Style::new()),
+                Cell::new(cut_to_name_width(&run.role_shown()), BOLD),
+                Cell::new(
+                    run.queries
+                        .map(|count| count.to_string())
+                        .unwrap_or_default(),
+                    Style::new(),
+                ),
+                Cell::new(run.command.clone(), MUTED),
+            ]
+        })
+        .collect();
+    format_table(
+        &["AGE", "RUN ID", "DB", "ROLE", "QUERIES", "COMMAND"],
+        &rows,
+        Some(columns),
+        mode,
+    )
+}
+
+fn cut_to_name_width(text: &str) -> String {
+    console::truncate_str(text, NAME_COLUMN_WIDTH, "…").into_owned()
+}
+
+/// Formats `dbvalet status`: one row per ledger entry, and a hint when any wait for `gc`.
+pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) -> String {
+    if entries.is_empty() {
+        return "No active runs or orphaned logins.\n".to_owned();
+    }
+    let rows: Vec<Vec<Cell>> = entries
+        .iter()
+        .map(|entry| {
+            let (state, state_style) = match entry.state {
+                EntryState::Active => ("active", EMERALD),
+                EntryState::Orphaned => ("orphaned", AMBER),
+                EntryState::Unreadable => ("unreadable", CORAL),
+            };
+            let role_style = if entry.read_only == Some(false) {
+                AMBER
+            } else {
+                BOLD
+            };
+            let run = entry.run.as_ref();
+            vec![
+                Cell::new(state.to_owned(), state_style),
+                Cell::new(entry.database.clone(), Style::new()),
+                Cell::new(entry.login.clone(), BOLD),
+                Cell::new(
+                    run.map(RunSummary::role_shown).unwrap_or_default(),
+                    role_style,
+                ),
+                Cell::new(
+                    run.and_then(|run| run.proxy_port)
+                        .map(|port| format!("127.0.0.1:{port}"))
+                        .unwrap_or_default(),
+                    MUTED,
+                ),
+                Cell::new(
+                    run.and_then(|run| run.pid)
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_default(),
+                    MUTED,
+                ),
+                Cell::new(
+                    run.map(|run| format_age(&run.started_at, now))
+                        .unwrap_or_default(),
+                    MUTED,
+                ),
+            ]
+        })
+        .collect();
+    let mut out = format_table(
+        &["STATE", "DB", "LOGIN", "ROLE", "PROXY", "PID", "AGE"],
+        &rows,
+        None,
+        mode,
+    );
+    let orphans = entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Orphaned)
+        .count();
+    let waiting = match orphans {
+        0 => return out,
+        1 => "1 orphaned login waits".to_owned(),
+        count => format!("{count} orphaned logins wait"),
+    };
+    let _ = match mode {
+        StyleMode::Plain => writeln!(out, "hint: {waiting} for `dbvalet gc`"),
+        StyleMode::Styled => writeln!(
+            out,
+            "{AMBER}hint:{AMBER:#} {waiting} for {BOLD}dbvalet gc{BOLD:#}"
+        ),
+    };
+    out
+}
+
+/// Pretty JSON with a trailing newline, never styled.
+pub fn format_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_string_pretty(value)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// One table cell and how a terminal styles it.
+struct Cell {
+    text: String,
+    style: Style,
+}
+
+impl Cell {
+    fn new(text: String, style: Style) -> Self {
+        Self { text, style }
+    }
+}
+
+/// Lines up `rows` under `headings`, each column as wide as its widest cell. With
+/// `max_width`, the last column is cut short with `…` so each row fits.
+fn format_table(
+    headings: &[&str],
+    rows: &[Vec<Cell>],
+    max_width: Option<usize>,
+    mode: StyleMode,
+) -> String {
+    let heading_row: Vec<Cell> = headings
+        .iter()
+        .map(|heading| Cell::new((*heading).to_owned(), MUTED))
+        .collect();
+    let widths: Vec<usize> = (0..headings.len())
+        .map(|column| {
+            std::iter::once(&heading_row)
+                .chain(rows)
+                .map(|row| console::measure_text_width(&row[column].text))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let last = headings.len() - 1;
+    let before_last: usize = widths[..last].iter().sum::<usize>() + COLUMN_GAP.len() * last;
+    let last_width = max_width.map_or(usize::MAX, |max| {
+        max.saturating_sub(before_last).max(MIN_LAST_COLUMN_WIDTH)
+    });
+    let mut out = String::new();
+    for row in std::iter::once(&heading_row).chain(rows) {
+        for (column, cell) in row.iter().enumerate() {
+            if column > 0 {
+                out.push_str(COLUMN_GAP);
+            }
+            let text = if column == last {
+                console::truncate_str(&cell.text, last_width, "…")
+            } else {
+                console::pad_str(&cell.text, widths[column], console::Alignment::Left, None)
+            };
+            let style = cell.style;
+            match mode {
+                // An empty cell stays unstyled, so a row's trailing blanks can be trimmed.
+                StyleMode::Styled if !cell.text.is_empty() => {
+                    let _ = write!(out, "{style}{text}{style:#}");
+                }
+                StyleMode::Styled | StyleMode::Plain => out.push_str(&text),
+            }
+        }
+        out.truncate(out.trim_end_matches(' ').len());
+        out.push('\n');
+    }
+    out
 }
 
 /// Formats a lease length in its largest whole unit: `8h`, `15m`, or `90s`.
@@ -684,7 +891,11 @@ pub fn format_styled_error_chain(err: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use super::*;
+    use crate::runlog::{LoggedStatement, RunDetail};
+    use crate::status::EntryState;
 
     fn has_ansi(text: &str) -> bool {
         text.contains('\x1b')
@@ -915,20 +1126,18 @@ mod tests {
                 "dbvalet_aaaaaaaaaaaaaaaa",
                 Some(3),
                 Duration::from_secs(252),
-                "aaaaaaaaaaaaaaaa",
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 3 queries · 4m 12s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 3 queries · 4m 12s  (dbvalet log --last)\n"
         );
         assert_eq!(
             format_run_receipt(
                 "dbvalet_aaaaaaaaaaaaaaaa",
                 Some(1),
                 Duration::from_millis(1_400),
-                "aaaaaaaaaaaaaaaa",
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1 query · 1.4s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1 query · 1.4s  (dbvalet log --last)\n"
         );
     }
 
@@ -939,10 +1148,296 @@ mod tests {
                 "dbvalet_aaaaaaaaaaaaaaaa",
                 None,
                 Duration::from_millis(1_400),
-                "aaaaaaaaaaaaaaaa",
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1.4s  (dbvalet log aaaaaaaaaaaaaaaa)\n"
+            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1.4s  (dbvalet log --last)\n"
+        );
+    }
+
+    fn run(run_id: &str, started_at: &str, role: &str, queries: Option<u64>) -> RunSummary {
+        RunSummary {
+            run_id: run_id.to_owned(),
+            started_at: started_at.to_owned(),
+            database: "app".to_owned(),
+            role: role.to_owned(),
+            role_unreadable: false,
+            command: "psql -c 'select 1'".to_owned(),
+            pid: Some(4242),
+            proxy_port: Some(54321),
+            queries,
+        }
+    }
+
+    /// 2026-11-26T10:15:30Z
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_795_688_130)
+    }
+
+    #[test]
+    fn a_runs_age_is_shown_in_its_largest_whole_unit() {
+        assert_eq!(format_age("2026-11-26T10:15:18Z", now()), "12s ago");
+        assert_eq!(format_age("2026-11-26T10:11:00Z", now()), "4m ago");
+        assert_eq!(format_age("2026-11-26T07:00:00Z", now()), "3h ago");
+        assert_eq!(format_age("2026-11-24T10:15:30Z", now()), "2d ago");
+    }
+
+    #[test]
+    fn a_start_time_after_now_shows_as_zero_seconds_and_a_malformed_one_as_blank() {
+        assert_eq!(format_age("2026-11-26T10:20:00Z", now()), "0s ago");
+        assert_eq!(format_age("", now()), "");
+        assert_eq!(format_age("2026-11-26T10:15", now()), "");
+    }
+
+    #[test]
+    fn the_run_table_lines_up_age_run_id_database_role_queries_and_command() {
+        let runs = [
+            run(
+                "bbbbbbbbbbbbbbbb",
+                "2026-11-26T10:11:00Z",
+                "writer",
+                Some(12),
+            ),
+            run("aaaaaaaaaaaaaaaa", "2026-11-24T10:15:30Z", "reader", None),
+        ];
+
+        assert_eq!(
+            format_run_table(&runs, now(), 80, StyleMode::Plain),
+            "AGE     RUN ID            DB   ROLE    QUERIES  COMMAND\n\
+             4m ago  bbbbbbbbbbbbbbbb  app  writer  12       psql -c 'select 1'\n\
+             2d ago  aaaaaaaaaaaaaaaa  app  reader           psql -c 'select 1'\n"
+        );
+    }
+
+    #[test]
+    fn a_long_command_is_cut_with_an_ellipsis_to_fit_an_80_column_terminal() {
+        let mut long = run(
+            "aaaaaaaaaaaaaaaa",
+            "2026-11-26T10:15:18Z",
+            "reader",
+            Some(1),
+        );
+        long.command = format!("psql -c '{}'", "x".repeat(80));
+
+        let table = format_run_table(&[long], now(), 80, StyleMode::Plain);
+        let row = table.lines().nth(1).unwrap();
+
+        assert_eq!(
+            row,
+            "12s ago  aaaaaaaaaaaaaaaa  app  reader  1        psql -c 'xxxxxxxxxxxxxxxxxxxxx…"
+        );
+    }
+
+    #[test]
+    fn a_long_database_alias_and_role_are_cut_so_the_row_fits_an_80_column_terminal() {
+        let mut long = run(
+            "aaaaaaaaaaaaaaaa",
+            "2026-11-26T10:15:18Z",
+            "a_role_name_that_goes_on",
+            Some(1),
+        );
+        long.database = "analytics-warehouse-eu-west-replica-number-two".to_owned();
+
+        let table = format_run_table(&[long], now(), 80, StyleMode::Plain);
+
+        assert_eq!(
+            table,
+            "AGE      RUN ID            DB            ROLE          QUERIES  COMMAND\n\
+             12s ago  aaaaaaaaaaaaaaaa  analytics-w…  a_role_name…  1        psql -c 'select…\n"
+        );
+    }
+
+    #[test]
+    fn a_role_name_holding_a_pasted_password_is_redacted_in_the_table_and_the_json() {
+        let pasted = run(
+            "aaaaaaaaaaaaaaaa",
+            "2026-11-26T10:15:18Z",
+            "postgresql://admin:pw-role-table-62@db/app",
+            Some(1),
+        );
+
+        let table = format_run_table(std::slice::from_ref(&pasted), now(), 80, StyleMode::Styled);
+        let json = format_json(&[pasted]).unwrap();
+
+        assert!(!table.contains("pw-role-table-62"), "{table}");
+        assert!(!json.contains("pw-role-table-62"), "{json}");
+        assert!(json.contains(r#""role": "[REDACTED]""#), "{json}");
+    }
+
+    #[test]
+    fn a_styled_run_table_shows_the_role_as_a_bold_badge_and_mutes_the_age() {
+        let table = format_run_table(
+            &[run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-26T10:15:18Z",
+                "writer",
+                Some(1),
+            )],
+            now(),
+            80,
+            StyleMode::Styled,
+        );
+
+        assert!(
+            table.contains(&format!("{BOLD}writer{BOLD:#}")),
+            "{table:?}"
+        );
+        assert!(
+            table.contains(&format!("{MUTED}12s ago{MUTED:#}")),
+            "{table:?}"
+        );
+    }
+
+    #[test]
+    fn the_run_list_json_names_every_field_in_snake_case() {
+        let json = format_json(&[run(
+            "aaaaaaaaaaaaaaaa",
+            "2026-11-26T10:15:18Z",
+            "reader",
+            Some(3),
+        )])
+        .unwrap();
+
+        assert_eq!(
+            json,
+            r#"[
+  {
+    "run_id": "aaaaaaaaaaaaaaaa",
+    "started_at": "2026-11-26T10:15:18Z",
+    "database": "app",
+    "role": "reader",
+    "command": "psql -c 'select 1'",
+    "pid": 4242,
+    "proxy_port": 54321,
+    "queries": 3
+  }
+]
+"#
+        );
+    }
+
+    #[test]
+    fn one_runs_json_adds_its_statements_to_the_summary_fields() {
+        let detail = RunDetail {
+            summary: run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-26T10:15:18Z",
+                "reader",
+                Some(1),
+            ),
+            statements: vec![LoggedStatement {
+                at: "2026-11-26T10:15:19Z".to_owned(),
+                kind: "query",
+                sql: "select 1".to_owned(),
+            }],
+        };
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&format_json(&detail).unwrap()).unwrap();
+
+        assert_eq!(parsed["run_id"], "aaaaaaaaaaaaaaaa");
+        assert_eq!(parsed["queries"], 1);
+        assert_eq!(
+            parsed["statements"],
+            serde_json::json!([{"at": "2026-11-26T10:15:19Z", "kind": "query", "sql": "select 1"}])
+        );
+    }
+
+    fn entry(state: EntryState, read_only: Option<bool>, run: Option<RunSummary>) -> StatusEntry {
+        StatusEntry {
+            database: "app".to_owned(),
+            login: "dbvalet_aaaaaaaaaaaaaaaa".to_owned(),
+            state,
+            read_only,
+            error: None,
+            run,
+        }
+    }
+
+    #[test]
+    fn status_lists_an_active_run_with_its_port_and_pid_and_an_orphan_with_the_gc_hint() {
+        let entries = [
+            entry(
+                EntryState::Active,
+                None,
+                Some(run(
+                    "aaaaaaaaaaaaaaaa",
+                    "2026-11-26T10:11:00Z",
+                    "reader",
+                    Some(2),
+                )),
+            ),
+            entry(EntryState::Orphaned, Some(true), None),
+        ];
+
+        assert_eq!(
+            format_status(&entries, now(), StyleMode::Plain),
+            "STATE     DB   LOGIN                     ROLE    PROXY            PID   AGE\n\
+             active    app  dbvalet_aaaaaaaaaaaaaaaa  reader  127.0.0.1:54321  4242  4m ago\n\
+             orphaned  app  dbvalet_aaaaaaaaaaaaaaaa\n\
+             hint: 1 orphaned login waits for `dbvalet gc`\n"
+        );
+    }
+
+    #[test]
+    fn status_with_an_empty_ledger_says_nothing_is_running() {
+        assert_eq!(
+            format_status(&[], now(), StyleMode::Plain),
+            "No active runs or orphaned logins.\n"
+        );
+    }
+
+    #[test]
+    fn a_writable_orphans_role_is_amber_and_a_held_entrys_role_is_neutral() {
+        let writable = entry(
+            EntryState::Orphaned,
+            Some(false),
+            Some(run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-26T10:11:00Z",
+                "writer",
+                Some(2),
+            )),
+        );
+        let held = entry(
+            EntryState::Active,
+            None,
+            Some(run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-26T10:11:00Z",
+                "owner",
+                Some(2),
+            )),
+        );
+
+        let shown = format_status(&[writable, held], now(), StyleMode::Styled);
+
+        assert!(
+            shown.contains(&format!("{AMBER}writer{AMBER:#}")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("{BOLD}owner {BOLD:#}")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_json_names_the_state_and_nests_the_run_log_summary() {
+        let json = format_json(&[entry(EntryState::Orphaned, Some(false), None)]).unwrap();
+
+        assert_eq!(
+            json,
+            r#"[
+  {
+    "database": "app",
+    "login": "dbvalet_aaaaaaaaaaaaaaaa",
+    "state": "orphaned",
+    "read_only": false,
+    "error": null,
+    "run": null
+  }
+]
+"#
         );
     }
 
