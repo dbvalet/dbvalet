@@ -165,7 +165,10 @@ pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<b
         .read(true)
         .append(true)
         .open(path)
-        .map_err(read_failed)?;
+        .map_err(|source| ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        })?;
     // Two setups appending at once take turns, and the second sees the first's entry.
     file.lock().map_err(read_failed)?;
     let mut existing = String::new();

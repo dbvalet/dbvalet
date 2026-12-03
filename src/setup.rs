@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use nix::sys::termios::{self, FlushArg, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind};
 
 use crate::DatabaseAlias;
 use crate::config::{self, ConfigError, RoleGrant};
 use crate::endpoint::{Endpoint, EndpointError, Tls, TrustRoot};
 use crate::keychain::{self, AdminLogin, KeychainError};
+use crate::runlog;
 use crate::source::direct::{self, InitError};
 use crate::ui::{self, StyleMode};
 
@@ -78,6 +79,12 @@ pub async fn run(
     let mut terminate = watch(SignalKind::terminate())?;
     let mut hangup = watch(SignalKind::hangup())?;
     let mut interrupt = watch(SignalKind::interrupt())?;
+    // cliclack draws what each prompt takes, so the terminal itself never needs to echo. Off for
+    // the whole walk, a paste meant for a later prompt is never shown, and whatever is still
+    // unread when setup returns is dropped rather than left for the shell. Ctrl-C stays a signal,
+    // so it still stops setup while it talks to the database.
+    let _quiet =
+        EchoOff::start(LocalFlags::ECHO | LocalFlags::ICANON).map_err(SetupError::Prompt)?;
     // Prompts run off this thread, so a signal is seen while one waits for a key.
     let signal = tokio::select! {
         result = walk(&cwd, alias, allow_plaintext, stdout_mode, stderr_mode) => return result,
@@ -88,10 +95,10 @@ pub async fn run(
     // A prompt may have left echo off or the cursor hidden. Its thread still sets the terminal's
     // mode around each key it reads, so drop the keys it hasn't read (they would otherwise reach
     // the shell) and let it settle back into waiting for one before restoring. That thread also
-    // keeps the runtime from shutting down, so exit from here. TCSANOW, because waiting for
-    // output to drain would hang while the user has paused the terminal.
-    // shortcut: a prompt thread descheduled for the whole settle can still set its mode after
-    // this restore; a key loop setup owns, stopped before restoring, would close that.
+    // keeps the runtime from shutting down, so exit from here.
+    // shortcut: a prompt thread that sets its mode after this restore wins, which happens when
+    // it is descheduled for the whole settle or blocked on paused output (Ctrl-S); a key loop
+    // setup owns, stopped before restoring, would close that (#136).
     let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
     tokio::time::sleep(PROMPT_SETTLE).await;
     let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
@@ -181,14 +188,23 @@ fn ask_alias() -> Result<DatabaseAlias, SetupError> {
         .map_err(prompt_failed)
 }
 
-/// Whether to overwrite the stored login. Only an explicit yes replaces it.
+/// Whether to overwrite the stored login: only the typed word `replace` does. A yes/no confirm
+/// would take a connection string pasted here as a string of answers, and an input would show
+/// it, so the answer is masked and anything else keeps the stored login.
 fn ask_replace(alias: &DatabaseAlias) -> Result<bool, SetupError> {
-    cliclack::confirm(format!(
-        "The keychain already holds an admin login for `{alias}`. Replace it?"
+    let answer = cliclack::password(format!(
+        "The keychain already holds an admin login for `{alias}`. \
+         Type `replace` to replace it, or press Enter to keep it"
     ))
-    .initial_value(false)
+    .allow_empty()
     .interact()
-    .map_err(prompt_failed)
+    .map(SecretString::from)
+    .map_err(prompt_failed)?;
+    Ok(is_replace(answer.expose_secret()))
+}
+
+fn is_replace(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("replace")
 }
 
 fn ask_connection_string(
@@ -196,7 +212,8 @@ fn ask_connection_string(
     allow_plaintext: bool,
 ) -> Result<SecretString, SetupError> {
     let checked_alias = alias.clone();
-    let _echo_off = EchoOff::start().map_err(SetupError::Prompt)?;
+    // Ctrl-C between key reads arrives as a key, so it cancels instead of killing setup here.
+    let _keys_only = EchoOff::start(LocalFlags::ISIG).map_err(SetupError::Prompt)?;
     cliclack::password("Admin connection string")
         .validate(move |input: &String| {
             keychain::check(
@@ -226,18 +243,16 @@ fn connection_string_problem(err: &KeychainError) -> String {
     }
 }
 
-/// Keeps the terminal from echoing, buffering lines or turning Ctrl-C into a signal until
-/// dropped. Between cliclack's key reads the terminal is back in this mode, so a paste landing
-/// then is neither shown in full nor held back a line at a time, and Ctrl-C still cancels.
+/// Clears `flags` (echo, line buffering, Ctrl-C as a signal) on stdin until dropped. Between
+/// cliclack's key reads the terminal is back in this mode, so a paste landing then is neither
+/// shown nor held back a line at a time.
 struct EchoOff(Termios);
 
 impl EchoOff {
-    fn start() -> io::Result<Self> {
+    fn start(flags: LocalFlags) -> io::Result<Self> {
         let saved = termios::tcgetattr(io::stdin())?;
         let mut quiet = saved.clone();
-        quiet
-            .local_flags
-            .remove(LocalFlags::ECHO | LocalFlags::ICANON | LocalFlags::ISIG);
+        quiet.local_flags.remove(flags);
         quiet.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
         quiet.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &quiet)?;
@@ -267,12 +282,18 @@ async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<St
         let mut select = cliclack::multiselect("Schemas dbvalet_reader may read")
             .initial_values(public.collect())
             .required(true);
+        // Any role that can create a schema names it, so it is shown escaped and granted as is.
         for schema in &schemas {
-            select = select.item(schema.clone(), schema, "");
+            select = select.item(schema.clone(), shown(schema), "");
         }
         select.interact().map_err(prompt_failed)
     })
     .await
+}
+
+/// A name from the database, on one line with its control characters escaped.
+fn shown(name: &str) -> String {
+    runlog::sanitize_single_line(name)
 }
 
 async fn grant_reader(
@@ -283,14 +304,19 @@ async fn grant_reader(
     let report = direct::init(alias, admin, schemas).await?;
     cliclack::log::success(format!(
         "dbvalet_reader can read the tables in {} of database `{}`",
-        schemas.join(", "),
-        report.database
+        schemas
+            .iter()
+            .map(|schema| shown(schema))
+            .collect::<Vec<_>>()
+            .join(", "),
+        shown(&report.database)
     ))
     .map_err(prompt_failed)?;
     for (schema, count) in &report.unreadable_tables {
         cliclack::log::warning(format!(
-            "{count} existing tables in `{schema}` stay unreadable because another role \
-             owns them: their owner must GRANT SELECT on them TO dbvalet_reader"
+            "{count} existing tables in `{}` stay unreadable because another role \
+             owns them: their owner must GRANT SELECT on them TO dbvalet_reader",
+            shown(schema)
         ))
         .map_err(prompt_failed)?;
     }
@@ -599,6 +625,29 @@ mod tests {
         let cli = crate::cli::Cli::try_parse_from(command.split(' '));
 
         assert!(cli.is_ok(), "{command}: {}", cli.unwrap_err());
+    }
+
+    #[test]
+    fn only_the_typed_word_replace_replaces_the_stored_login() {
+        assert!(is_replace("replace"));
+        assert!(is_replace("  Replace \t"));
+        assert!(!is_replace(""));
+        assert!(!is_replace("y"));
+        assert!(!is_replace("yes"));
+        assert!(!is_replace("postgresql://admin:pw@localhost:5432/app"));
+    }
+
+    #[test]
+    fn a_name_from_the_database_is_shown_without_its_control_characters() {
+        let name = "evil\x1b]0;PWNED\x07wipe\x1b[2Jtwo\nlines";
+
+        let shown = shown(name);
+
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(
+            shown.contains("evil") && shown.contains("lines"),
+            "{shown:?}"
+        );
     }
 
     #[test]

@@ -17,6 +17,8 @@ const TEST_KEYCHAIN_VAR: &str = "DBVALET_TEST_KEYCHAIN";
 /// How long a wizard test may take from spawn to exit.
 const SETUP_RUN_LIMIT: Duration = Duration::from_secs(10);
 const ESCAPE: &[u8] = b"\x1b";
+/// How long a step with no text to wait for pauses, as a person would between keys.
+const KEY_GAP: Duration = Duration::from_millis(50);
 
 fn empty_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -36,7 +38,8 @@ struct SetupRun {
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
-/// step, waits until the terminal shows its text, then types its keys. A terminal that `echoes`
+/// step, waits until the terminal shows its text (or for [`KEY_GAP`], when it has none), then
+/// types its keys. A terminal that `echoes`
 /// starts as a user's does; otherwise it starts raw, so it never echoes what the test types.
 fn answer_setup(dir: &Path, args: &[&str], echoes: bool, steps: &[(&str, &[u8])]) -> SetupRun {
     drive_setup(dir, args, echoes, steps, None)
@@ -93,6 +96,9 @@ fn drive_setup(
     let mut shown = Vec::new();
     let mut seen_up_to = 0;
     for (text, keys) in steps {
+        if text.is_empty() {
+            std::thread::sleep(KEY_GAP);
+        }
         loop {
             let unseen = String::from_utf8_lossy(&shown[seen_up_to..]).into_owned();
             if let Some(at) = unseen.find(text) {
@@ -302,6 +308,34 @@ fn ctrl_c_typed_with_a_paste_at_the_connection_string_prompt_leaves_none_of_it_f
         run.terminal
     );
     assert_eq!(String::from_utf8_lossy(&run.unread), "");
+}
+
+#[test]
+fn ctrl_c_with_keys_typed_ahead_at_the_alias_prompt_leaves_none_of_them_for_the_shell() {
+    let dir = empty_dir("setup-ctrl-c-alias");
+
+    let run = answer_setup(
+        &dir,
+        &[],
+        true,
+        // Typed once the prompt waits for a key; a terminal without a session for setup, like
+        // this one, would otherwise swallow Ctrl-C instead of signalling.
+        &[
+            ("Alias for this database", b""),
+            ("", b"\x03echo TYPED-AHEAD\r"),
+        ],
+    );
+
+    // Ctrl-C cancels the prompt (1) or, between its key reads, arrives as SIGINT (130).
+    assert!(
+        matches!(run.status.code(), Some(1 | 130)),
+        "terminal: {}",
+        run.terminal
+    );
+    assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "wrote {left:?}");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+use nix::sys::termios::{SetArg, SpecialCharacterIndices, cfmakeraw, tcgetattr, tcsetattr};
 
 use crate::init::{GRANTS_SNAPSHOT, admin_sql, superuser_text_in};
 use crate::support::{DBVALET, doctor, login, run_in, superuser_sql, text};
@@ -18,6 +18,9 @@ const SETUP_RUN_LIMIT: Duration = Duration::from_secs(60);
 const ENTER: &[u8] = b"\r";
 const ESCAPE: &[u8] = b"\x1b";
 const UP_SPACE_ENTER: &[u8] = b"\x1b[A \r";
+const REPLACE_QUESTION: &str = "Type `replace` to replace it";
+/// How long a step with no text to wait for pauses, as a person would between keys.
+const KEY_GAP: Duration = Duration::from_millis(50);
 
 /// Creates the superuser login `name` with password `pw-<name>`, a database `name` it owns
 /// holding a `billing` schema beside `public`, and an empty project directory.
@@ -58,17 +61,18 @@ fn reader_entry(name: &str) -> String {
 struct SetupRun {
     status: ExitStatus,
     terminal: String,
+    /// Typed input setup left unread, which the shell would read next.
+    unread: Vec<u8>,
 }
 
-/// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
-/// step, waits until the terminal shows its text, then types its keys.
+/// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal, which
+/// starts in a user's echoing mode. For each step, waits until the terminal shows its text (or
+/// for [`KEY_GAP`], when it has none), then types its keys.
 fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
-    // Raw from the start, so the terminal itself never echoes what the test types.
-    let mut termios = tcgetattr(&pty.slave).unwrap();
-    cfmakeraw(&mut termios);
-    tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+    // Read once setup has exited, for the input it left behind.
+    let next_reader = std::fs::File::from(pty.slave.try_clone().unwrap());
     let terminal_stdout = pty.slave.try_clone().unwrap();
     let terminal_stderr = pty.slave.try_clone().unwrap();
     let mut cmd = Command::new(DBVALET);
@@ -82,7 +86,8 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
         .stdout(Stdio::from(terminal_stdout))
         .stderr(Stdio::from(terminal_stderr));
     let mut child = cmd.spawn().unwrap();
-    // Only the child may hold the terminal's other end, so reading it ends when the run does.
+    // Once `next_reader` is dropped only the child holds the terminal's other end, so reading
+    // it ends when the run does.
     drop(cmd);
 
     let mut master = std::fs::File::from(pty.master);
@@ -100,6 +105,9 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
     let mut shown = Vec::new();
     let mut seen_up_to = 0;
     for (text, keys) in steps {
+        if text.is_empty() {
+            std::thread::sleep(KEY_GAP);
+        }
         loop {
             let unseen = String::from_utf8_lossy(&shown[seen_up_to..]).into_owned();
             if let Some(at) = unseen.find(text) {
@@ -122,6 +130,7 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let unread = take_unread(next_reader);
     while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
         shown.extend(chunk);
@@ -129,7 +138,20 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
     SetupRun {
         status,
         terminal: String::from_utf8_lossy(&shown).into_owned(),
+        unread,
     }
+}
+
+/// Returns what is waiting to be read on the terminal, without waiting for more.
+fn take_unread(mut reader: std::fs::File) -> Vec<u8> {
+    let mut termios = tcgetattr(&reader).unwrap();
+    cfmakeraw(&mut termios);
+    termios.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
+    termios.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    tcsetattr(&reader, SetArg::TCSANOW, &termios).unwrap();
+    let mut unread = Vec::new();
+    let _ = reader.read_to_end(&mut unread);
+    unread
 }
 
 fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
@@ -158,8 +180,10 @@ fn setup_on_a_fresh_database_stores_the_login_grants_both_schemas_and_creates_db
 
     assert_eq!(run.status.code(), Some(0), "terminal: {}", run.terminal);
     assert!(!run.terminal.contains(&format!("pw-{name}")));
+    // The terminal writes each newline as `\r\n`.
     assert!(
         run.terminal
+            .replace("\r\n", "\n")
             .contains("Ready. Start an agent with:\n  dbvalet run --allow-plaintext -- claude"),
         "terminal: {}",
         run.terminal
@@ -195,7 +219,7 @@ fn running_setup_again_and_reusing_the_stored_login_changes_nothing() {
         &dir,
         &[name],
         &[
-            ("Replace it?", ENTER),
+            (REPLACE_QUESTION, ENTER),
             ("Schemas dbvalet_reader may read", UP_SPACE_ENTER),
         ],
     );
@@ -230,7 +254,10 @@ fn escape_after_choosing_to_replace_the_stored_login_keeps_the_old_one() {
     let run = answer_setup(
         &dir,
         &[name],
-        &[("Replace it?", b"y"), ("Admin connection string", ESCAPE)],
+        &[
+            (REPLACE_QUESTION, b"replace\r"),
+            ("Admin connection string", ESCAPE),
+        ],
     );
 
     assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
@@ -272,4 +299,150 @@ fn setup_appends_its_entry_to_an_existing_dbvalet_toml_after_a_yes_and_keeps_its
         std::fs::read_to_string(dir.join("dbvalet.toml")).unwrap(),
         format!("{existing}\n{}", reader_entry(name))
     );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn ctrl_c_with_a_paste_at_the_replace_question_shows_none_of_it_and_leaves_none_for_the_shell() {
+    let name = "e2e_setup_replace_ctrl_c";
+    let dir = admin_with_two_schemas(name);
+    let stored = login(name, url(name).trim_end());
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let burst = [b"\x03".as_slice(), url(name).as_bytes()].concat();
+
+    let run = answer_setup(&dir, &[name], &[(REPLACE_QUESTION, b""), ("", &burst)]);
+
+    // Ctrl-C cancels the prompt (1) or, between its key reads, arrives as SIGINT (130).
+    assert!(
+        matches!(run.status.code(), Some(1 | 130)),
+        "{}",
+        run.terminal
+    );
+    assert!(
+        !run.terminal.contains(&format!("pw-{name}")),
+        "{}",
+        run.terminal
+    );
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
+    assert!(doctor(name).status.success());
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_connection_string_pasted_slowly_at_the_replace_question_keeps_the_stored_login_unseen() {
+    let name = "e2e_setup_replace_paste";
+    let dir = admin_with_two_schemas(name);
+    let stored = login(name, url(name).trim_end());
+    assert!(stored.status.success(), "login: {}", text(&stored.stderr));
+    let paste = url(name);
+    let mut steps: Vec<(&str, &[u8])> = vec![(REPLACE_QUESTION, b"")];
+    steps.extend(paste.as_bytes().chunks(1).map(|key| ("", key)));
+    steps.push(("Schemas dbvalet_reader may read", ESCAPE));
+
+    let run = answer_setup(&dir, &[name], &steps);
+
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
+    assert!(run.terminal.contains("setup cancelled"), "{}", run.terminal);
+    assert!(
+        !run.terminal.contains(&format!("pw-{name}")),
+        "{}",
+        run.terminal
+    );
+    assert!(
+        !run.terminal.contains("Admin connection string"),
+        "{}",
+        run.terminal
+    );
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
+    assert!(doctor(name).status.success());
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn ctrl_c_with_keys_typed_ahead_at_the_schema_list_leaves_none_of_them_for_the_shell() {
+    let name = "e2e_setup_schemas_ctrl_c";
+    let dir = admin_with_two_schemas(name);
+
+    let run = answer_setup(
+        &dir,
+        &[name],
+        &[
+            ("Admin connection string", url(name).as_bytes()),
+            ("Schemas dbvalet_reader may read", b""),
+            ("", b"\x03echo TYPED-AHEAD\r"),
+        ],
+    );
+
+    assert!(
+        matches!(run.status.code(), Some(1 | 130)),
+        "{}",
+        run.terminal
+    );
+    assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn ctrl_c_with_keys_typed_ahead_at_the_append_question_leaves_none_of_them_for_the_shell() {
+    let name = "e2e_setup_append_ctrl_c";
+    let dir = admin_with_two_schemas(name);
+    let existing = "[databases.other.roles]\n\
+                    reader = { member_of = \"dbvalet_reader\", read_only = true }\n";
+    std::fs::write(dir.join("dbvalet.toml"), existing).unwrap();
+
+    let run = answer_setup(
+        &dir,
+        &[name],
+        &[
+            ("Admin connection string", url(name).as_bytes()),
+            ("Schemas dbvalet_reader may read", ENTER),
+            ("Append it to", b""),
+            ("", b"\x03echo TYPED-AHEAD\r"),
+        ],
+    );
+
+    assert!(
+        matches!(run.status.code(), Some(1 | 130)),
+        "{}",
+        run.terminal
+    );
+    assert!(!run.terminal.contains("TYPED-AHEAD"), "{}", run.terminal);
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("dbvalet.toml")).unwrap(),
+        existing
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn schema_names_holding_terminal_controls_are_listed_escaped() {
+    let name = "e2e_setup_hostile_schemas";
+    let dir = admin_with_two_schemas(name);
+    admin_sql(
+        name,
+        r"DO $$ BEGIN
+            EXECUTE format('CREATE SCHEMA %I', E'evil\x1b]0;PWNED\x07');
+            EXECUTE format('CREATE SCHEMA %I', E'wipe\x1b[2J');
+            EXECUTE format('CREATE SCHEMA %I', E'two\nlines');
+          END $$;",
+    );
+
+    let run = answer_setup(
+        &dir,
+        &[name],
+        &[
+            ("Admin connection string", url(name).as_bytes()),
+            ("Schemas dbvalet_reader may read", b""),
+            ("", ESCAPE),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
+    assert!(run.terminal.contains("evil"), "{}", run.terminal);
+    assert!(!run.terminal.contains("\x1b]0;PWNED"), "{}", run.terminal);
+    assert!(!run.terminal.contains("wipe\x1b[2J"), "{}", run.terminal);
+    assert!(!run.terminal.contains("two\nlines"), "{}", run.terminal);
+    assert!(!run.terminal.contains("two\r\nlines"), "{}", run.terminal);
 }

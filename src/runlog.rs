@@ -720,7 +720,7 @@ fn needs_terminal_escape(ch: char) -> bool {
 
 /// Replaces newlines and tabs with spaces and escapes control, Unicode line-separator, and
 /// bidirectional formatting characters so an entry stays on one safe terminal line.
-fn sanitize_single_line(text: &str) -> String {
+pub(crate) fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut prev_space = false;
