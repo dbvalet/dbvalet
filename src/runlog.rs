@@ -743,9 +743,24 @@ fn shown_role(role: &str) -> String {
     }
 }
 
+/// Every header key but `role` that a dbvalet writer has written (`format_header`): v0.1.0's,
+/// plus `pid` and `proxy_port` from #123.
+const HEADER_KEYS: [&str; 9] = [
+    "run_id",
+    "started_at",
+    "database",
+    "valid_until",
+    "max_ttl",
+    "sql_log",
+    "pid",
+    "proxy_port",
+    "command",
+];
+
 /// The header's raw bytes, with its role line shown as [`RunSummary::role_shown`] shows it
 /// (a log written before roles were redacted may hold a pasted password there), and whether
-/// it ended at its blank line. It stops at a line cut short, or at the line cap.
+/// it ended at its blank line. Any other line not starting `<key>: ` for a key in [`HEADER_KEYS`] is
+/// hidden whole. It stops at a line cut short, or at the line cap.
 fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, bool)> {
     let mut header = Vec::new();
     let mut line = Vec::new();
@@ -759,22 +774,19 @@ fn header_with_role_label(reader: &mut impl BufRead) -> io::Result<(Vec<u8>, boo
             return Ok((header, true));
         }
         let cut_short = !line.ends_with(b"\n");
-        // A role line spaced or cased unlike the writer's is still a role, shown blank.
-        let is_role = line
-            .iter()
-            .position(|&byte| byte == b':')
-            .is_some_and(|colon| line[..colon].trim_ascii().eq_ignore_ascii_case(b"role"));
-        if is_role {
-            let role = line
-                .strip_prefix(b"role: ")
-                .and_then(|value| value.strip_suffix(b"\n"))
-                .map(std::str::from_utf8);
-            let shown = match role {
+        if let Some(value) = line.strip_prefix(b"role: ") {
+            let shown = match value.strip_suffix(b"\n").map(std::str::from_utf8) {
                 Some(Ok(role)) => shown_role(role.strip_suffix('\r').unwrap_or(role)),
-                // Cut short, garbled or damaged, it may no longer look like the URI it holds.
+                // Cut short or garbled, it may no longer look like the URI it holds.
                 _ => String::new(),
             };
             line = format!("role: {shown}\n").into_bytes();
+        } else if !HEADER_KEYS.iter().any(|key| {
+            line.strip_prefix(key.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b": "))
+        }) {
+            // No dbvalet writer wrote it: it may be a role line whose key was damaged.
+            line = format!("{REDACTED_SECRET}\n").into_bytes();
         }
         header.extend_from_slice(&line);
         if cut_short {
@@ -2176,7 +2188,7 @@ mod tests {
     fn a_header_without_its_blank_line_by_the_line_cap_is_shown_no_further() {
         let dir = temp_runs_dir("header-past-line-cap");
         fs::create_dir_all(&dir).unwrap();
-        let mut log = "note: filler\n".repeat(MAX_HEADER_LINES);
+        let mut log = "database: app\n".repeat(MAX_HEADER_LINES);
         log.push_str("role: postgresql://u:pw-line-cap-81@db/app\n\n");
         fs::write(
             dir.join("20261202T150837.000000000Z-aaaaaaaaaaaaaaaa.log"),
@@ -2189,7 +2201,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(shown).unwrap(),
-            "note: filler\n".repeat(MAX_HEADER_LINES)
+            "database: app\n".repeat(MAX_HEADER_LINES)
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2229,8 +2241,12 @@ mod tests {
     }
 
     #[test]
-    fn a_v0_1_0_role_line_not_written_exactly_role_colon_space_is_shown_blank() {
-        let prefixes: [&[u8]; 7] = [
+    fn a_header_line_no_dbvalet_writer_wrote_is_hidden_by_last_and_by_its_id() {
+        let prefixes: [&[u8]; 11] = [
+            b"role ",
+            b"ro\0e: ",
+            b"role= ",
+            "role\u{a0}: ".as_bytes(),
             b"role:\xff",
             b"role:\t",
             b"role:",
@@ -2240,12 +2256,12 @@ mod tests {
             b"ROLE: ",
         ];
         for prefix in prefixes {
-            let dir = temp_runs_dir("legacy-role-damaged-separator");
+            let dir = temp_runs_dir("header-line-no-writer-wrote");
             fs::create_dir_all(&dir).unwrap();
             let log = [
                 &b"run_id: aaaaaaaaaaaaaaaa\n"[..],
                 prefix,
-                b"postgresql://u:pw-separator-29@db/app\n\n",
+                b"postgres://u:pw-damaged-key-29@db/app\nsql_log: enabled\n\nbody\n",
             ]
             .concat();
             fs::write(
@@ -2254,14 +2270,14 @@ mod tests {
             )
             .unwrap();
 
-            let mut shown = Vec::new();
-            copy_newest_to_in(&dir, &mut shown).unwrap();
+            let mut last = Vec::new();
+            copy_newest_to_in(&dir, &mut last).unwrap();
+            let mut by_id = Vec::new();
+            copy_to_in(&dir, "aaaaaaaaaaaaaaaa", &mut by_id).unwrap();
 
-            assert_eq!(
-                String::from_utf8(shown).unwrap(),
-                "run_id: aaaaaaaaaaaaaaaa\nrole: \n\n",
-                "{prefix:?}"
-            );
+            let expected = "run_id: aaaaaaaaaaaaaaaa\n[REDACTED]\nsql_log: enabled\n\nbody\n";
+            assert_eq!(String::from_utf8(last).unwrap(), expected, "{prefix:?}");
+            assert_eq!(String::from_utf8(by_id).unwrap(), expected, "{prefix:?}");
             let _ = fs::remove_dir_all(&dir);
         }
     }
