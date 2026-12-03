@@ -7,7 +7,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
-use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
+use nix::sys::termios::{
+    SetArg, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr, tcsetattr,
+};
 use nix::unistd::Pid;
 
 const DBVALET: &str = env!("CARGO_BIN_EXE_dbvalet");
@@ -29,6 +31,8 @@ struct SetupRun {
     terminal: String,
     /// The terminal's modes before setup started, and after it exited.
     modes: (Termios, Termios),
+    /// Typed input setup left unread, which the shell would read next.
+    unread: Vec<u8>,
 }
 
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal. For each
@@ -54,6 +58,8 @@ fn drive_setup(
         tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
     }
     let modes_before = tcgetattr(&pty.slave).unwrap();
+    // Read once setup has exited, for the input it left behind.
+    let next_reader = std::fs::File::from(pty.slave.try_clone().unwrap());
     let terminal_stdout = pty.slave.try_clone().unwrap();
     let terminal_stderr = pty.slave.try_clone().unwrap();
     let mut cmd = Command::new(DBVALET);
@@ -68,7 +74,8 @@ fn drive_setup(
         .stdout(Stdio::from(terminal_stdout))
         .stderr(Stdio::from(terminal_stderr));
     let mut child = cmd.spawn().unwrap();
-    // Only the child may hold the terminal's other end, so reading it ends when the run does.
+    // Once `next_reader` is dropped only the child holds the terminal's other end, so reading
+    // it ends when the run does.
     drop(cmd);
 
     let mut master = std::fs::File::from(pty.master);
@@ -111,6 +118,8 @@ fn drive_setup(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let modes_after = tcgetattr(&master).unwrap();
+    let unread = take_unread(next_reader);
     while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
         shown.extend(chunk);
@@ -118,8 +127,21 @@ fn drive_setup(
     SetupRun {
         status,
         terminal: String::from_utf8_lossy(&shown).into_owned(),
-        modes: (modes_before, tcgetattr(&master).unwrap()),
+        modes: (modes_before, modes_after),
+        unread,
     }
+}
+
+/// Returns what is waiting to be read on the terminal, without waiting for more.
+fn take_unread(mut reader: std::fs::File) -> Vec<u8> {
+    let mut termios = tcgetattr(&reader).unwrap();
+    cfmakeraw(&mut termios);
+    termios.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
+    termios.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    tcsetattr(&reader, SetArg::TCSANOW, &termios).unwrap();
+    let mut unread = Vec::new();
+    let _ = reader.read_to_end(&mut unread);
+    unread
 }
 
 fn kill_and_fail(child: &mut std::process::Child, shown: &[u8], why: &str) -> ! {
@@ -256,6 +278,30 @@ fn a_connection_string_pasted_into_a_terminal_that_echoes_is_never_shown() {
         "terminal: {}",
         run.terminal
     );
+}
+
+#[test]
+fn ctrl_c_typed_with_a_paste_at_the_connection_string_prompt_leaves_none_of_it_for_the_shell() {
+    let dir = empty_dir("setup-ctrl-c-paste");
+
+    let run = answer_setup(
+        &dir,
+        &["setup-ctrl-c-paste"],
+        true,
+        &[(
+            "Admin connection string",
+            b"\x03postgresql://admin:pw-setup-burst-5d1@localhost/app\r",
+        )],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(run.terminal.contains("setup cancelled"), "{}", run.terminal);
+    assert!(
+        !run.terminal.contains("pw-setup-burst-5d1"),
+        "terminal: {}",
+        run.terminal
+    );
+    assert_eq!(String::from_utf8_lossy(&run.unread), "");
 }
 
 #[test]

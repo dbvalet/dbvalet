@@ -88,10 +88,14 @@ pub async fn run(
     // A prompt may have left echo off or the cursor hidden. Its thread still sets the terminal's
     // mode around each key it reads, so drop the keys it hasn't read (they would otherwise reach
     // the shell) and let it settle back into waiting for one before restoring. That thread also
-    // keeps the runtime from shutting down, so exit from here.
+    // keeps the runtime from shutting down, so exit from here. TCSANOW, because waiting for
+    // output to drain would hang while the user has paused the terminal.
+    // shortcut: a prompt thread descheduled for the whole settle can still set its mode after
+    // this restore; a key loop setup owns, stopped before restoring, would close that.
     let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
     tokio::time::sleep(PROMPT_SETTLE).await;
-    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &saved);
+    let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
+    let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &saved);
     let _ = console::Term::stderr().show_cursor();
     std::process::exit(128 + signal as i32);
 }
@@ -243,6 +247,9 @@ impl EchoOff {
 
 impl Drop for EchoOff {
     fn drop(&mut self) {
+        // Keys typed after the prompt stopped reading, such as the rest of a paste after Ctrl-C,
+        // would reach the shell and be echoed there.
+        let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
         let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0);
     }
 }
@@ -421,7 +428,8 @@ fn run_command(
         String::new()
     };
     let role = role
-        .map(|role| format!(" --role {role}"))
+        // `=`, so a name starting with `-` still parses as the value.
+        .map(|role| format!(" --role={role}"))
         .unwrap_or_default();
     let plaintext = if allow_plaintext {
         " --allow-plaintext"
@@ -578,8 +586,19 @@ mod tests {
         let app: DatabaseAlias = "app".parse().unwrap();
         assert_eq!(
             run_command(&app, 1, Some("readonly"), false),
-            "dbvalet run --role readonly -- claude"
+            "dbvalet run --role=readonly -- claude"
         );
+    }
+
+    #[test]
+    fn the_printed_run_command_parses_even_for_a_role_named_like_a_flag() {
+        use clap::Parser;
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let command = run_command(&app, 2, Some("-ro"), true);
+
+        let cli = crate::cli::Cli::try_parse_from(command.split(' '));
+
+        assert!(cli.is_ok(), "{command}: {}", cli.unwrap_err());
     }
 
     #[test]
