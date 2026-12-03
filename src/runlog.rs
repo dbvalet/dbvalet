@@ -718,7 +718,7 @@ pub(crate) fn name_label(name: &str) -> String {
 
 /// Returns whether a character can forge lines, inject terminal escapes, or reorder
 /// displayed text in a terminal or editor.
-fn needs_terminal_escape(ch: char) -> bool {
+pub(crate) fn needs_terminal_escape(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,

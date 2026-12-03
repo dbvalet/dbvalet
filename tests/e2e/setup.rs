@@ -489,21 +489,32 @@ fn a_schema_named_with_terminal_controls_is_listed_escaped_and_granted_by_its_ex
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn a_grant_with_no_effect_on_a_schema_named_with_terminal_controls_is_reported_escaped() {
+fn a_grant_with_no_effect_names_the_schema_escaped_and_its_advice_grants_the_exact_schema() {
     let name = "e2e_setup_hostile_denied";
     let dir = createrole_admin_with_own_database(name);
-    // Another role owns it, and the admin may only use it, so its grant only warns.
+    // A backslash, a newline and an escape sequence. Another role owns the schema, and the admin
+    // may only use it, so its grant only warns.
+    let schema = r"E'odd\\name\nwith\x1b[2Jesc'";
     superuser_sql_in(
         name,
         &format!(
             r"DO $$ BEGIN
-                EXECUTE format('CREATE SCHEMA %I AUTHORIZATION postgres', E'evil\x1b]0;PWNED\x07');
-                EXECUTE format('GRANT USAGE ON SCHEMA %I TO {name}', E'evil\x1b]0;PWNED\x07');
+                EXECUTE format('CREATE SCHEMA %I AUTHORIZATION postgres', {schema});
+                EXECUTE format('GRANT USAGE ON SCHEMA %I TO {name}', {schema});
               END $$;"
         ),
     );
+    let usage = || {
+        superuser_text_in(
+            name,
+            &format!(
+                "SELECT has_schema_privilege('dbvalet_reader', oid, 'USAGE')::text
+                 FROM pg_namespace WHERE nspname = {schema}"
+            ),
+        )
+    };
 
-    // Listed as evil…, public, with the cursor on public: Up picks evil….
+    // Listed as odd…, public, with the cursor on public: Up picks odd….
     let run = answer_setup(
         &dir,
         &[name],
@@ -514,12 +525,38 @@ fn a_grant_with_no_effect_on_a_schema_named_with_terminal_controls_is_reported_e
     );
 
     assert_eq!(run.status.code(), Some(1), "{}", run.terminal);
-    assert!(run.terminal.contains("had no effect"), "{}", run.terminal);
-    assert!(
-        run.terminal.contains(r"evil\u{1b}]0;PWNED\u{7}"),
-        "{}",
-        run.terminal
-    );
-    assert!(!run.terminal.contains("\x1b]0;PWNED"), "{}", run.terminal);
+    assert!(!run.terminal.contains("with\x1b[2J"), "{}", run.terminal);
     assert!(!dir.join("dbvalet.toml").exists());
+    let error = run
+        .terminal
+        .lines()
+        .find(|line| line.contains("had no effect"))
+        .unwrap_or_else(|| panic!("no grant error: {}", run.terminal));
+    assert!(
+        error.contains(r"the grant on schema `odd\\name\u{a}with\u{1b}[2Jesc` had no effect"),
+        "{error}"
+    );
+    // The advice runs as printed and grants the schema itself, not a look-alike.
+    let advice = error
+        .split_once("must run ")
+        .and_then(|(_, rest)| rest.split_once(", or run"))
+        .map(|(sql, _)| sql)
+        .unwrap_or_else(|| panic!("no advice: {error}"));
+    assert_eq!(usage(), "false");
+    let granted = Command::new("psql")
+        .args([
+            &format!("postgresql://postgres:e2e-throwaway@localhost:5432/{name}"),
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            advice,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        granted.status.success(),
+        "{advice}: {}",
+        text(&granted.stderr)
+    );
+    assert_eq!(usage(), "true", "{advice}");
 }

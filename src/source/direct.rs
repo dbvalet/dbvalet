@@ -1118,6 +1118,29 @@ fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// An identifier in SQL printed for a person to run: the exact name, and safe on a terminal.
+/// A name holding a control or other non-printing character is written in PostgreSQL's
+/// Unicode-escape form, `U&"…"`, with those characters as `\XXXX`.
+fn sql_ident(ident: &str) -> String {
+    if !ident.chars().any(crate::runlog::needs_terminal_escape) {
+        return quote_ident(ident);
+    }
+    let mut out = String::from("U&\"");
+    for ch in ident.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\\\"),
+            // Every character the check escapes is in the Basic Multilingual Plane.
+            ch if crate::runlog::needs_terminal_escape(ch) => {
+                out.push_str(&format!("\\{:04X}", u32::from(ch)));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -1133,6 +1156,16 @@ fn describe_sql_error(err: &tokio_postgres::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_sql_names_the_exact_identifier_and_escapes_what_a_terminal_would_act_on() {
+        assert_eq!(sql_ident("public"), r#""public""#);
+        assert_eq!(sql_ident(r#"a\b "c""#), r#""a\b ""c""""#);
+        assert_eq!(
+            sql_ident("odd\\name\nwith\x1b[2J\"q\u{202E}"),
+            r#"U&"odd\\name\000Awith\001B[2J""q\202E""#
+        );
+    }
 
     fn alias() -> DatabaseAlias {
         "app".parse().unwrap()

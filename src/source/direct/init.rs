@@ -5,7 +5,7 @@ use tokio_postgres::Transaction;
 use super::doctor::{create_role_check, read_rights};
 use super::{
     CREATEROLE_SELF_GRANT_VERSION_NUM, GroupRoleStatus, SourceError, check_mint_prerequisites,
-    connect, describe_sql_error, inspect_group_role, quote_ident,
+    connect, describe_sql_error, inspect_group_role, quote_ident, sql_ident,
 };
 use crate::DatabaseAlias;
 use crate::keychain::AdminLogin;
@@ -240,7 +240,7 @@ async fn grant_reader_to_admin(
     Err(InitError::AdminLacksRights {
         user: user.to_owned(),
         missing: missing.join(", "),
-        fix: format!("GRANT dbvalet_reader TO {} {options}", quote_ident(user)),
+        fix: format!("GRANT dbvalet_reader TO {} {options}", sql_ident(user)),
     })
 }
 
@@ -300,7 +300,7 @@ async fn check_reach(
         // Escaped for the terminal: any role that can create a database or schema names it.
         return Err(InitError::DatabaseNotGranted {
             database: name_label(database),
-            quoted: name_label(&quote_ident(database)),
+            quoted: sql_ident(database),
         });
     }
     let mut unreadable_tables = Vec::new();
@@ -323,7 +323,7 @@ async fn check_reach(
         if !usage {
             return Err(InitError::SchemaNotGranted {
                 schema: name_label(schema),
-                quoted: name_label(&quote_ident(schema)),
+                quoted: sql_ident(schema),
             });
         }
         if unreadable > 0 {
