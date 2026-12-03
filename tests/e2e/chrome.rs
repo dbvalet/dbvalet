@@ -204,7 +204,10 @@ fn on_a_terminal_the_frame_and_receipt_go_to_stderr_around_the_childs_output() {
         "terminal: {shown:?}"
     );
     assert!(after.contains(" · 1 query · "), "terminal: {shown:?}");
-    assert!(after.contains("  (dbvalet log "), "terminal: {shown:?}");
+    assert!(
+        after.contains("  (dbvalet log --last)"),
+        "terminal: {shown:?}"
+    );
 }
 
 #[test]
@@ -287,7 +290,10 @@ fn on_a_terminal_a_run_without_a_sql_log_leaves_the_count_out_of_the_receipt() {
     assert!(run.status.success(), "terminal: {shown}");
     let (_, receipt) = shown.split_once("╰ dbvalet  dropped dbvalet_").unwrap();
     assert!(!receipt.contains("quer"), "terminal: {shown:?}");
-    assert!(receipt.contains("  (dbvalet log "), "terminal: {shown:?}");
+    assert!(
+        receipt.contains("  (dbvalet log --last)"),
+        "terminal: {shown:?}"
+    );
 }
 
 #[test]
@@ -486,4 +492,43 @@ fn on_a_terminal_a_run_that_reached_max_ttl_gets_its_notice_and_no_receipt() {
         "terminal: {shown:?}"
     );
     assert!(!shown.contains('╰'), "terminal: {shown:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn log_last_after_a_terminal_run_opens_that_run_with_the_receipts_query_count() {
+    let dir = project_with_reader("e2e-chrome-log-last");
+
+    let _sweeping = sweeping();
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--allow-plaintext",
+            "--",
+            "psql",
+            "-AtX",
+            "-c",
+            "SELECT 1",
+            "-c",
+            "SELECT 2",
+        ],
+        &[("NO_COLOR", "1")],
+    );
+    let last = Command::new(DBVALET)
+        .current_dir(&dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(["log", "--last", "--json"])
+        .output()
+        .unwrap();
+
+    let shown = &run.terminal;
+    assert!(run.status.success(), "terminal: {shown}");
+    let (_, receipt) = shown.split_once("╰ dbvalet  dropped dbvalet_").unwrap();
+    let (run_id, receipt) = receipt.split_once(' ').unwrap();
+    assert!(receipt.starts_with("· 2 queries · "), "terminal: {shown:?}");
+    let last: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert_eq!(last["run_id"], run_id);
+    assert_eq!(last["queries"], 2);
+    assert_eq!(last["statements"][1]["sql"], "SELECT 2");
 }

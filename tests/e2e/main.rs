@@ -5,6 +5,7 @@
 
 mod cancel;
 mod chrome;
+mod completions;
 mod dangerous_roles;
 mod expiry;
 mod init;
@@ -18,6 +19,7 @@ mod run_log;
 mod run_proxy;
 mod setup;
 mod signals;
+mod status;
 mod support;
 mod sweep_gc;
 mod teardown_hostile;
