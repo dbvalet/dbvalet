@@ -51,7 +51,7 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::{DatabaseAlias, is_run_id, state_dir};
 
 mod redact;
-use redact::{redact_after_secret_keyword, redact_sql, redact_uri_passwords};
+use redact::{redact_command_argument, redact_sql};
 
 const RUNS_SUBDIR: &str = "runs";
 const LOG_EXTENSION: &str = ".log";
@@ -566,8 +566,7 @@ fn format_command(command: &[OsString], secrets: &RunSecrets) -> String {
             out.push(OMITTED_ARG.to_owned());
             continue;
         };
-        let uri_redacted = redact_uri_passwords(text);
-        let (redacted, needs_next) = redact_after_secret_keyword(&uri_redacted);
+        let (redacted, needs_next) = redact_command_argument(text);
         redact_next = needs_next;
         let scrubbed = secrets.scrub(&redacted);
         let single_line = sanitize_single_line(&scrubbed);
@@ -1067,8 +1066,7 @@ fn parse_statement(line: &str) -> Option<LoggedStatement> {
 /// How a role name is shown: on one safe line, with a pasted password redacted, since
 /// dbvalet.toml names roles freely. Policy and PostgreSQL still get the exact name.
 pub(crate) fn role_label(role: &str) -> String {
-    let (redacted, _) =
-        redact_after_secret_keyword(&redact_uri_passwords(&sanitize_single_line(role)));
+    let (redacted, _) = redact_command_argument(&sanitize_single_line(role));
     redacted
 }
 
@@ -1709,6 +1707,132 @@ mod tests {
         for (arg, expected) in cases {
             let cmd = vec![OsString::from("psql"), OsString::from(arg)];
             assert_eq!(format_command(&cmd, &secrets), expected, "input: {arg}");
+        }
+    }
+
+    #[test]
+    fn a_password_hidden_by_escapes_continuations_or_userinfo_whitespace_is_redacted_in_headers() {
+        let secrets = sample_secrets();
+        let cases = [
+            (
+                "SELECT dblink(E'postgresql://u@h/db?pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'postgresql\\x3a//u:synthetic-pw@h', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\167ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink('host=h pass'\n'word=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass'\n'\\x77ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'x'); -- password",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', E'\\n')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', E'SELECT\\x201')",
+                "psql -c [REDACTED]",
+            ),
+            ("SELECT U&'\\x41 synthetic-invalid'", "psql -c [REDACTED]"),
+            (
+                "SELECT dblink(U&'host=h pass!0077ord=synthetic-pw' UESCAPE '!', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'postgresql:/\\57'\n'0user:synthetic-pw@h/db', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'postgresql\\x3a//u:synthetic-password-tail@h/db', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            ("SELECT 'uescape'", "psql -c \"SELECT 'uescape'\""),
+            (
+                "SELECT 'name', 'C:\\users'",
+                "psql -c \"SELECT 'name', 'C:\\\\users'\"",
+            ),
+            (
+                "SELECT dblink(E'application_name=x://u:a\\x20pass\\x77ord=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink('application_name=x://u:a password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('application_name=x://u:[REDACTED]\"",
+            ),
+            (
+                "SELECT dblink('application_name=''x://u:a''password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('application_name=''x://u:[REDACTED]\"",
+            ),
+            (
+                "SELECT dblink('application_name=''x://u:a'' password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('application_name=''x://u:[REDACTED]\"",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE U&'ALTER ROLE x PASS!0057ORD ' UESCAPE '!' || quote_literal('synthetic-template'); END $$",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,'\n'synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
+            ),
+            (
+                "SELECT dblink('postgresql://u:abc synthetic-tail@h/db', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u:[REDACTED]@h/db', 'SELECT 1')\"",
+            ),
+            (
+                "SELECT dblink('postgresql://u:abc\u{a0}synthetic-tail@h/db', 'SELECT 1')",
+                "psql -c \"SELECT dblink('postgresql://u:[REDACTED]@h/db', 'SELECT 1')\"",
+            ),
+            (
+                "SELECT 'http://x' AS a, 'b@c'",
+                "psql -c \"SELECT 'http://x' AS a, 'b@c'\"",
+            ),
+            (
+                "SELECT E'tab\\there', 'http://x:1' AS a, 'b@c'",
+                "psql -c \"SELECT E'tab\\\\there', 'http://x:[REDACTED]@c'\"",
+            ),
+        ];
+        for (arg, expected) in cases {
+            let cmd = vec![
+                OsString::from("psql"),
+                OsString::from("-c"),
+                OsString::from(arg),
+            ];
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {arg}");
+        }
+        for (uri, expected) in [
+            (
+                "postgresql://u:abc synthetic-tail@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+            (
+                "postgresql://u:abc\u{a0}synthetic-tail@h/db",
+                "psql postgresql://u:[REDACTED]@h/db",
+            ),
+        ] {
+            let cmd = vec![OsString::from("psql"), OsString::from(uri)];
+            assert_eq!(format_command(&cmd, &secrets), expected, "input: {uri}");
         }
     }
 
