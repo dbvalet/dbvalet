@@ -14,6 +14,7 @@ mod limits;
 mod login_doctor;
 mod plaintext_fallback;
 mod protocol;
+mod replace_login;
 mod role_default;
 mod run_log;
 mod run_proxy;

@@ -126,11 +126,20 @@ async fn walk(
         None => ask(ask_alias).await?,
     };
     let stored_before = keychain::contains(&alias)?;
+    let replaceable = match keychain::check_replaceable(&alias) {
+        Ok(()) => true,
+        Err(err @ (KeychainError::Orphaned { .. } | KeychainError::InUse { .. })) => {
+            cliclack::log::warning(format!("Keeping the stored admin login: {err}"))
+                .map_err(prompt_failed)?;
+            false
+        }
+        Err(err) => return Err(err.into()),
+    };
     let replace = {
         let alias = alias.clone();
         move || ask_replace(&alias)
     };
-    let new_login = if stored_before && !ask(replace).await? {
+    let new_login = if stored_before && !(replaceable && ask(replace).await?) {
         None
     } else {
         let alias = alias.clone();
@@ -150,6 +159,7 @@ async fn walk(
         if !stored_before && keychain::contains(&alias)? {
             return Err(SetupError::StoredMeanwhile { alias });
         }
+        keychain::check_replaceable(&alias)?;
         keychain::store(&alias, connection_string)?;
         cliclack::log::success(format!(
             "Stored the admin login for `{alias}` in the keychain"

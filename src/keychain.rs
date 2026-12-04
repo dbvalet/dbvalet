@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::DatabaseAlias;
 use crate::endpoint::{Endpoint, EndpointError, Tls, TrustRoot};
+use crate::ledger::{self, Dependent, LedgerError};
 use crate::tls::{self, TlsError};
 
 mod connection_string;
@@ -71,6 +72,18 @@ pub enum KeychainError {
     Ambiguous { alias: DatabaseAlias },
     #[error("the OS keychain isn't available ({reason}){fix}", fix = UNAVAILABLE_FIX)]
     Unavailable { reason: String },
+    #[error(
+        "the admin login for `{alias}` can't be replaced yet: a killed run left the login \
+         `{login}` on the database it points at. Run `dbvalet gc` to drop it, then try again"
+    )]
+    Orphaned { alias: DatabaseAlias, login: String },
+    #[error(
+        "the admin login for `{alias}` can't be replaced while a run is using it (its login \
+         `{login}`): wait for that run to end, then try again"
+    )]
+    InUse { alias: DatabaseAlias, login: String },
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
     #[error(transparent)]
     Endpoint(#[from] EndpointError),
     #[error(transparent)]
@@ -111,6 +124,24 @@ pub fn check(
 ) -> Result<AdminLogin, KeychainError> {
     check_for_store(alias, connection_string)?;
     parse(alias, connection_string, allow_plaintext)
+}
+
+/// Refuses to replace `alias`'s stored login while a ledger entry still needs it, since a sweep
+/// can drop a leftover login only through the admin login that created it.
+// shortcut: a run that loads the old login before the store and writes its ledger entry after
+// this check gets past it. If that run is then killed, its login outlives the sweep until its
+// VALID UNTIL, at most LEASE_AHEAD (15 minutes) past its last push. A per-alias lock held from
+// load to ledger entry, and from this check to the store, would close that.
+pub fn check_replaceable(alias: &DatabaseAlias) -> Result<(), KeychainError> {
+    if !contains(alias)? {
+        return Ok(());
+    }
+    let alias = alias.clone();
+    match ledger::dependent(&alias)? {
+        None => Ok(()),
+        Some(Dependent::Orphan { login }) => Err(KeychainError::Orphaned { alias, login }),
+        Some(Dependent::Live { login }) => Err(KeychainError::InUse { alias, login }),
+    }
 }
 
 /// Whether the keychain holds an entry for `alias`, even one dbvalet can't read.
@@ -259,6 +290,13 @@ mod tests {
             "{err}"
         );
         assert_hides_password(&err);
+    }
+
+    #[test]
+    fn an_alias_with_no_stored_login_can_always_have_one_stored() {
+        let alias: DatabaseAlias = "unit-test-never-stored".parse().unwrap();
+
+        assert!(check_replaceable(&alias).is_ok());
     }
 
     #[test]
