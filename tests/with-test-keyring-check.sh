@@ -14,6 +14,7 @@ failures=0
 mkdir "$work/bin" "$work/locked-restart-bin"
 
 # Stands in for `cargo test`: records its arguments, then plays this call's step of $STUB_PLAN.
+# Like libtest, it leaves out a test named by --skip.
 cat >"$work/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -22,27 +23,50 @@ read -ra steps <<<"$STUB_PLAN"
 step=${steps[$(($(wc -l <"$STUB_CALLS") - 1))]}
 daemon=$(pgrep -n -f 'gnome-keyring-daemon --foreground --unlock')
 
-# A real crash logs GLib criticals, then spends a moment writing its core dump before it exits.
-log_crash() {
-    echo "** (gnome-keyring-daemon): CRITICAL **: stub: assertion 'client' failed" >"/proc/$daemon/fd/2"
-    sleep 1
+pass() {
+    if [[ " $* " != *" --skip $1 "* ]]; then
+        echo "test $1 ... ok"
+    fi
+}
+
+# What the real crashes log on the daemon's stderr just before it aborts.
+log_fatal_error() {
+    echo "(gnome-keyring-daemon): GLib-ERROR **: stub: g_variant_new: expected GVariant of type 'v'" >"/proc/$daemon/fd/2"
 }
 
 case $step in
 pass)
-    echo 'test a_test_that_passes ... ok'
-    echo 'test a_test_the_crash_breaks ... ok'
+    pass a_test_that_passes "$@"
+    pass a_test_the_crash_breaks "$@"
     ;;
 crash)
-    echo 'test a_test_that_passes ... ok'
-    log_crash
+    pass a_test_that_passes "$@"
+    log_fatal_error
     echo 'test a_test_the_crash_breaks ... FAILED'
     kill -ABRT "$daemon"
     sleep 600
     ;;
+fail)
+    echo 'test a_test_that_fails_on_its_own ... FAILED'
+    exit 101
+    ;;
 fail-then-crash)
     echo 'test a_test_that_fails_on_its_own ... FAILED'
-    log_crash
+    log_fatal_error
+    kill -ABRT "$daemon"
+    sleep 600
+    ;;
+silent-kill)
+    pass a_test_that_passes "$@"
+    kill -KILL "$daemon"
+    sleep 600
+    ;;
+stalled-copier-crash)
+    # Freezes the script's tee for longer than the script waits for it, then thaws it.
+    copier=$(pgrep -n -x tee)
+    kill -STOP "$copier"
+    setsid sh -c "sleep 8; kill -CONT $copier" &
+    log_fatal_error
     kill -ABRT "$daemon"
     sleep 600
     ;;
@@ -95,15 +119,22 @@ check "the job passes" test "$status" -eq 0
 check "no warning" lacks '::warning::'
 check "cargo ran once, unchanged" test "$calls" = 'test --locked --test e2e -- --ignored'
 
+echo "== A suite that fails while the keyring is up fails the job, with no restart"
+run_script "fail pass" "" 'cargo test --locked --test e2e -- --ignored'
+check "the job fails with the suite's status" test "$status" -eq 101
+check "no warning" lacks '::warning::'
+check "cargo ran once" test "$calls" = 'test --locked --test e2e -- --ignored'
+
 echo "== A crash restarts the keyring and re-runs only the tests that hadn't passed"
 run_script "crash pass pass" "" \
     'cargo test --locked --test e2e -- --ignored' 'cargo test --locked --test e2e_tls -- --ignored'
 check "the job passes" test "$status" -eq 0
-check "a warning names the crash" contains '::warning::The test keyring (gnome-keyring-daemon) exited mid-suite (signal SIGABRT); restarting it and re-running the tests that had not passed: cargo test --locked --test e2e -- --ignored'
+check "a warning names the crash" contains '::warning::The test keyring (gnome-keyring-daemon) crashed mid-suite (signal SIGABRT); restarting it and re-running the tests that had not passed: cargo test --locked --test e2e -- --ignored'
 check "the re-run skips only the test that passed, and the next command runs unchanged" \
     test "$calls" = 'test --locked --test e2e -- --ignored
 test --locked --test e2e -- --ignored --exact --skip a_test_that_passes
 test --locked --test e2e_tls -- --ignored'
+check "each command ran the test that passed once" test "$(grep -c '^test a_test_that_passes \.\.\. ok$' <<<"$output")" -eq 2
 
 echo "== A crash in a command that isn't cargo test re-runs it whole"
 run_script "crash pass" "" "sh -c 'cargo test --locked --test e2e_tls -- --ignored'"
@@ -111,18 +142,39 @@ check "the job passes" test "$status" -eq 0
 check "the re-run has the same arguments" test "$calls" = 'test --locked --test e2e_tls -- --ignored
 test --locked --test e2e_tls -- --ignored'
 
-echo "== A second crash fails the job"
+echo "== A second crash in the same command fails the job"
 run_script "crash crash" "" 'cargo test --locked --test e2e -- --ignored'
 check "the job fails" test "$status" -eq 1
 check "one warning" test "$(grep -c '::warning::' <<<"$output")" -eq 1
 check "the error names the second crash" contains '::error::The test keyring (gnome-keyring-daemon) exited mid-suite (signal SIGABRT); stopping: cargo test --locked --test e2e -- --ignored --exact --skip a_test_that_passes'
 
+echo "== A second crash in a later command fails the job"
+run_script "crash pass crash" "" \
+    'cargo test --locked --test e2e -- --ignored' 'cargo test --locked --test e2e_tls -- --ignored'
+check "the job fails" test "$status" -eq 1
+check "one warning" test "$(grep -c '::warning::' <<<"$output")" -eq 1
+check "the error names the later command" contains '::error::The test keyring (gnome-keyring-daemon) exited mid-suite (signal SIGABRT); stopping: cargo test --locked --test e2e_tls -- --ignored'
+
 echo "== A test that failed before the crash fails the job, with no restart"
 run_script "fail-then-crash pass" "" 'cargo test --locked --test e2e -- --ignored'
 check "the job fails" test "$status" -eq 1
 check "no warning" lacks '::warning::'
-check "it says why there's no re-run" contains 'A test failed before the test keyring logged its first error, so this command is not re-run.'
+check "it says why there's no re-run" contains 'Not re-running the command: a test failed before the test keyring logged a fatal GLib error.'
 check "the error names the crash" contains '::error::The test keyring (gnome-keyring-daemon) exited mid-suite (signal SIGABRT); stopping: cargo test --locked --test e2e -- --ignored'
+check "cargo ran once" test "$calls" = 'test --locked --test e2e -- --ignored'
+
+echo "== A keyring that dies without a fatal GLib error fails the job, with no restart"
+run_script "silent-kill pass" "" 'cargo test --locked --test e2e -- --ignored'
+check "the job fails" test "$status" -eq 1
+check "no warning" lacks '::warning::'
+check "it says why there's no re-run" contains 'Not re-running the command: the test keyring logged no fatal GLib error.'
+check "the error names the signal" contains '::error::The test keyring (gnome-keyring-daemon) exited mid-suite (signal SIGKILL); stopping: cargo test --locked --test e2e -- --ignored'
+
+echo "== A crash whose output can't be read in time fails the job, with no restart"
+run_script "stalled-copier-crash pass" "" 'cargo test --locked --test e2e -- --ignored'
+check "the job fails" test "$status" -eq 1
+check "no warning" lacks '::warning::'
+check "it says why there's no re-run" contains "Not re-running the command: its output didn't reach the log within 5 seconds."
 check "cargo ran once" test "$calls" = 'test --locked --test e2e -- --ignored'
 
 echo "== A restarted keyring that stays locked fails the job"

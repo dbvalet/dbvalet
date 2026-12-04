@@ -6,25 +6,30 @@
 # answered here, and keychain calls fail or hang. So check it before each command, and stop
 # the command the moment the daemon exits or its collection locks.
 #
-# gnome-keyring-daemon 50 can abort when a client goes away mid-call (GNOME gnome-keyring #195
-# and #206, unfixed upstream). So once per run, a daemon that exits mid-command is restarted,
-# and that command re-runs without the tests that had passed. A test that failed before the
-# daemon logged its first error failed on its own, so then the command isn't re-run.
+# gnome-keyring-daemon 50 can abort on a GLib error when a client goes away mid-call, and no
+# fixed version is packaged. So once per run, a command that such a crash interrupted re-runs
+# against a restarted daemon, without the tests that had passed. It isn't re-run if a test
+# failed before the daemon's fatal error, or if nothing shows that the daemon crashed.
 set -euo pipefail
 
 KEYRING_READY_SECONDS=30
 KEYRING_POLL_SECONDS=2
 DBUS_REPLY_MILLISECONDS=5000
-OUTPUT_DRAIN_SECONDS=5
-# The suite log's line where the daemon logged its first GLib critical or error.
-KEYRING_ERROR_MARK='-- the test keyring daemon logged an error here --'
+SUITE_STOP_SECONDS=10
+OUTPUT_SYNC_SECONDS=5
+# GLib's fatal messages: "Domain-ERROR **: ..." and "Domain:ERROR:file:line:...". GLib
+# aborts right after one, so a test that fails after it was broken by the crash.
+KEYRING_FATAL_ERROR=': ERROR [*][*]:|-ERROR [*][*]:|:ERROR:'
 
-suite_log=$(mktemp)
+# The daemon's stderr and every command's output go through one pipe, so this log has them in
+# the order they were written.
+output_log=$(mktemp)
+exec {output}> >(tee "$output_log")
 keyring=
 bus_name=
 suite=
 watcher=
-copier=
+attempt=0
 restarted=false
 
 cleanup() {
@@ -33,26 +38,15 @@ cleanup() {
         kill -TERM -- "$suite" "-$suite" 2>/dev/null || true
     fi
     kill "$keyring" ${watcher:+"$watcher"} 2>/dev/null || true
-    rm -f "$suite_log"
+    rm -f "$output_log"
 }
 trap cleanup EXIT
-
-# Copies the daemon's stderr to ours, marking the suite log at each critical or error.
-relay_keyring_stderr() {
-    local line
-    while IFS= read -r line; do
-        if [[ $line == *CRITICAL* || $line == *ERROR* ]]; then
-            printf '%s\n' "$KEYRING_ERROR_MARK" >>"$suite_log"
-        fi
-        printf '%s\n' "$line" >&2
-    done
-}
 
 # --foreground keeps the daemon our child, so we can wait on it. The password is a throwaway for
 # this runner's empty login keyring. Arguments are passed on, e.g. --replace.
 start_keyring() {
     gnome-keyring-daemon --foreground --unlock --components=secrets "$@" \
-        < <(printf e2e-throwaway) >/dev/null 2> >(relay_keyring_stderr) &
+        < <(printf e2e-throwaway) >/dev/null 2>&"$output" &
     keyring=$!
 }
 
@@ -101,38 +95,55 @@ wait_until_collection_locks() {
     done
 }
 
+# Writes line $1 through the pipe and waits until tee has copied it to the log, so the log
+# holds everything written before it. Fails if tee doesn't catch up in time.
+sync_output() {
+    local deadline=$((SECONDS + OUTPUT_SYNC_SECONDS))
+    printf '%s\n' "$1" >&"$output"
+    until grep -qxF -- "$1" "$output_log"; do
+        ((SECONDS < deadline)) || return 1
+        sleep 0.1
+    done
+}
+
+# Stops the command's process group, killing what's left of it after SUITE_STOP_SECONDS, and
+# sets $suite_status to the command's exit status.
+stop_suite() {
+    local deadline=$((SECONDS + SUITE_STOP_SECONDS))
+    kill -TERM -- "$suite" "-$suite" 2>/dev/null || true
+    while kill -0 -- "-$suite" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.1
+    done
+    kill -KILL -- "-$suite" 2>/dev/null || true
+    suite_status=0
+    wait "$suite" || suite_status=$?
+}
+
 # Runs command $1 in its own session, so stopping it also stops the tests and dbvalet processes
-# it started, and copies its output to the suite log. Waits until it, the daemon or the watcher
-# ends, sets $ended to that PID and $status to its exit status, then stops the command and the
-# watcher.
+# it started. Waits until it, the daemon or the watcher ends, sets $ended to that PID and
+# $status to its exit status, then stops the command and the watcher. Marks the command's
+# start and end in the log, and sets $output_synced to whether the end mark reached it.
 run_watched() {
-    local output
-    : >"$suite_log"
-    exec {output}> >(tee -a "$suite_log")
-    copier=$!
-    setsid sh -c "$1" >&"$output" &
+    attempt=$((attempt + 1))
+    start_mark="== [$attempt] started: $1"
+    end_mark="== [$attempt] ended"
+    printf '%s\n' "$start_mark" >&"$output"
+    setsid sh -c "$1" >&"$output" 2>&1 &
     suite=$!
-    exec {output}>&-
     wait_until_collection_locks &
     watcher=$!
     status=0
+    # Left empty if wait returns without a PID, so no branch below takes it for one.
+    ended=
     wait -n -p ended "$keyring" "$watcher" "$suite" || status=$?
-    if [[ $ended != "$suite" ]]; then
-        # The PID as well, in case setsid hasn't made it a process group yet.
-        kill -TERM -- "$suite" "-$suite" 2>/dev/null || true
-    fi
     kill "$watcher" 2>/dev/null || true
+    suite_status=$status
+    if [[ $ended != "$suite" ]]; then
+        stop_suite
+    fi
     suite=
-    wait_for_copier
-}
-
-# Lets tee copy the suite's last lines before anything else is printed. A process the suite
-# left running may hold its output open, so give up after a few seconds.
-wait_for_copier() {
-    local deadline=$((SECONDS + OUTPUT_DRAIN_SECONDS))
-    while kill -0 "$copier" 2>/dev/null && ((SECONDS < deadline)); do
-        sleep 0.1
-    done
+    output_synced=true
+    sync_output "$end_mark" || output_synced=false
 }
 
 keyring_exit_reason() {
@@ -143,20 +154,38 @@ keyring_exit_reason() {
     fi
 }
 
-test_failed_before_keyring_error() {
-    awk -v mark="$KEYRING_ERROR_MARK" '
-        $0 == mark { exit }
-        / \.\.\. FAILED$/ { failed = 1; exit }
-        END { exit !failed }' "$suite_log"
+# Prints why the command that the daemon's exit interrupted mustn't be re-run, or nothing.
+why_not_rerun() {
+    if ((suite_status != 128 + 15 && suite_status != 128 + 9)); then
+        echo "it had already ended (exit status $suite_status)"
+    elif ! $output_synced; then
+        echo "its output didn't reach the log within $OUTPUT_SYNC_SECONDS seconds"
+    else
+        awk -v start="$start_mark" -v end="$end_mark" -v fatal="$KEYRING_FATAL_ERROR" '
+            $0 == start { inside = 1 }
+            !inside { next }
+            / \.\.\. FAILED$/ { failed = 1; exit }
+            $0 ~ fatal { crashed = 1; exit }
+            $0 == end { exit }
+            END {
+                if (failed) print "a test failed before the test keyring logged a fatal GLib error"
+                else if (!crashed) print "the test keyring logged no fatal GLib error"
+            }
+        ' "$output_log"
+    fi
 }
 
-# Prints command $1 with libtest's --skip for each test that passed in the suite log. Only a
+# Prints command $1 with libtest's --skip for each test that passed in its last run. Only a
 # `cargo test ... -- ...` command passes those on to libtest, so any other prints unchanged.
 without_passed_tests() {
     local skips
     case $1 in
     'cargo test '*' -- '*)
-        skips=$(sed -n 's/^test \([^ ]*\) \.\.\. ok$/ --skip \1/p' "$suite_log" | tr -d '\n')
+        skips=$(awk -v start="$start_mark" -v end="$end_mark" '
+            $0 == start { inside = 1 }
+            $0 == end { exit }
+            inside && / \.\.\. ok$/ { printf " --skip %s", $2 }
+        ' "$output_log")
         printf '%s --exact%s\n' "$1" "$skips"
         ;;
     *) printf '%s\n' "$1" ;;
@@ -168,10 +197,11 @@ for command in "$@"; do
     wait_until_keyring_unlocked
     run_watched "$command"
     if [[ $ended == "$keyring" ]] && ! $restarted; then
-        if test_failed_before_keyring_error; then
-            echo "A test failed before the test keyring logged its first error, so this command is not re-run." >&2
+        reason=$(why_not_rerun)
+        if [[ -n $reason ]]; then
+            echo "Not re-running the command: $reason." >&2
         else
-            echo "::warning::The test keyring (gnome-keyring-daemon) exited mid-suite ($(keyring_exit_reason)); restarting it and re-running the tests that had not passed: $command" >&2
+            echo "::warning::The test keyring (gnome-keyring-daemon) crashed mid-suite ($(keyring_exit_reason)); restarting it and re-running the tests that had not passed: $command" >&2
             restarted=true
             command=$(without_passed_tests "$command")
             # A test's keychain call may have made D-Bus start a locked daemon in its place.
