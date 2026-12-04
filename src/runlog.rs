@@ -36,7 +36,7 @@
 //!   `U+2029`), and bidirectional control characters are escaped both when written and when shown
 //!   by `dbvalet log`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -256,31 +256,31 @@ impl fmt::Display for RunSummary {
 pub enum RunLogError {
     #[error("can't find the state directory: set HOME or XDG_STATE_HOME")]
     NoStateDir,
-    #[error("couldn't create the run log directory {}", path.display())]
+    #[error("couldn't create the run log directory {}", name_label(.path))]
     CreateDir {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("couldn't create the run log {}", path.display())]
+    #[error("couldn't create the run log {}", name_label(.path))]
     CreateFile {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("couldn't write the run log header to {}", path.display())]
+    #[error("couldn't write the run log header to {}", name_label(.path))]
     WriteHeader {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("couldn't read the run log directory {}", path.display())]
+    #[error("couldn't read the run log directory {}", name_label(.path))]
     ReadDir {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("couldn't read the run log {}", path.display())]
+    #[error("couldn't read the run log {}", name_label(.path))]
     ReadFile {
         path: PathBuf,
         #[source]
@@ -1070,9 +1070,11 @@ pub(crate) fn role_label(role: &str) -> String {
     redacted
 }
 
-/// A name from a database or a config file, on one line with its control characters escaped.
-/// Backslashes and line breaks are escaped too, so two different names never look the same.
-pub(crate) fn name_label(name: &str) -> String {
+/// A name from a database, the keychain or a config file, or a path, on one line with its
+/// control characters escaped. Backslashes and line breaks are escaped too, so two different
+/// names never look the same. A path that isn't UTF-8 reads as [`Path::display`] shows it.
+pub(crate) fn name_label(name: impl AsRef<OsStr>) -> String {
+    let name = name.as_ref().to_string_lossy();
     let mut visible = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {

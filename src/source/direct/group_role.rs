@@ -3,6 +3,7 @@
 use tokio_postgres::GenericClient;
 
 use super::CREATEROLE_SELF_GRANT_VERSION_NUM;
+use crate::runlog::name_label;
 
 /// ADMIN counts only where `CREATE ROLE ... IN ROLE` can use it: held by the admin or by a role
 /// whose privileges it has. A role reached only through `SET ROLE` can't be the grantor.
@@ -177,7 +178,11 @@ fn describe_role_danger(member_of: &str, entry: &RoleEntry) -> String {
     if builtin {
         traits.push("built-in pg_* role");
     }
-    format!("is a member of `{}` ({})", entry.name, traits.join(", "))
+    format!(
+        "is a member of `{}` ({})",
+        name_label(&entry.name),
+        traits.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -288,6 +293,23 @@ mod tests {
                  is a member of `parent_admin` (CREATEROLE); \
                  is a member of `pg_execute_server_program` (built-in pg_* role)"
                     .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_dangerous_ancestor_named_with_terminal_controls_is_named_escaped() {
+        let entries = vec![
+            RoleEntry {
+                superuser: true,
+                ..role_entry("bad\x1b[2J\nboss")
+            },
+            role_entry("app_group"),
+        ];
+        assert_eq!(
+            classify_group_role("app_group", &entries),
+            GroupRoleStatus::Dangerous(
+                r"is a member of `bad\u{1b}[2J\u{a}boss` (SUPERUSER)".to_owned()
             )
         );
     }

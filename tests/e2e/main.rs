@@ -7,6 +7,7 @@ mod cancel;
 mod chrome;
 mod completions;
 mod dangerous_roles;
+mod escaped_names;
 mod expiry;
 mod init;
 #[cfg(target_os = "linux")]

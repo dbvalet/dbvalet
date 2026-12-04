@@ -322,7 +322,7 @@ fn restore_dropping_input(saved: &Termios) {
 async fn ask_schemas(alias: &DatabaseAlias, admin: &AdminLogin) -> Result<Vec<String>, SetupError> {
     cliclack::log::step(format!(
         "Connecting to {}",
-        runlog::name_label(&admin.endpoint().to_string())
+        runlog::name_label(admin.endpoint().to_string())
     ))
     .map_err(prompt_failed)?;
     let schemas = direct::list_schemas(alias, admin).await?;
@@ -355,7 +355,7 @@ async fn grant_reader(
         "dbvalet_reader can read the tables in {} of database `{}`",
         schemas
             .iter()
-            .map(|schema| runlog::name_label(schema))
+            .map(runlog::name_label)
             .collect::<Vec<_>>()
             .join(", "),
         runlog::name_label(&report.database)
@@ -382,7 +382,7 @@ async fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupErro
             path: path.clone(),
             source,
         })?;
-        return cliclack::log::success(format!("Created {}", path.display()))
+        return cliclack::log::success(format!("Created {}", runlog::name_label(&path)))
             .map_err(prompt_failed);
     };
     let existing = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
@@ -398,16 +398,16 @@ async fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupErro
     if appended.is_none() {
         return cliclack::log::info(format!(
             "{} already lists `{alias}`, so setup leaves it as it is",
-            path.display()
+            runlog::name_label(&path)
         ))
         .map_err(prompt_failed);
     };
     cliclack::note(
-        format!("New entry for {}", path.display()),
+        format!("New entry for {}", runlog::name_label(&path)),
         entry.trim_end(),
     )
     .map_err(prompt_failed)?;
-    let question = format!("Append it to {}?", path.display());
+    let question = format!("Append it to {}?", runlog::name_label(&path));
     let append = ask(move || {
         cliclack::confirm(question)
             .initial_value(true)
@@ -418,18 +418,19 @@ async fn write_config(cwd: &Path, alias: &DatabaseAlias) -> Result<(), SetupErro
     if !append {
         return cliclack::log::warning(format!(
             "Left {} unchanged: add the entry above before `dbvalet run`",
-            path.display()
+            runlog::name_label(&path)
         ))
         .map_err(prompt_failed);
     }
     if !config::append_entry(&path, alias, &entry)? {
         return cliclack::log::info(format!(
             "{} gained an entry for `{alias}` meanwhile, so setup leaves it as it is",
-            path.display()
+            runlog::name_label(&path)
         ))
         .map_err(prompt_failed);
     }
-    cliclack::log::success(format!("Added `{alias}` to {}", path.display())).map_err(prompt_failed)
+    cliclack::log::success(format!("Added `{alias}` to {}", runlog::name_label(&path)))
+        .map_err(prompt_failed)
 }
 
 /// Prints doctor's report, and the command to run when every check passes.
@@ -690,8 +691,7 @@ mod tests {
     fn names_that_differ_only_in_control_whitespace_or_backslashes_are_shown_differently() {
         let names = ["two\nlines", "two lines", "two\tlines", "a\\u{1b}", "a\x1b"];
 
-        let shown: std::collections::BTreeSet<_> =
-            names.iter().map(|name| runlog::name_label(name)).collect();
+        let shown: std::collections::BTreeSet<_> = names.iter().map(runlog::name_label).collect();
 
         assert_eq!(shown.len(), names.len(), "{shown:?}");
     }

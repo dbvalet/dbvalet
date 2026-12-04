@@ -17,6 +17,7 @@ use crate::keychain::AdminLogin;
 use crate::ledger::{self, LedgerError};
 use crate::policy;
 use crate::proxy::Proxy;
+use crate::runlog::name_label;
 
 pub mod direct;
 
@@ -72,8 +73,9 @@ pub enum SourceError {
     #[error("PostgreSQL {version} is end-of-life: dbvalet needs 15 or later")]
     TooOld { version: String },
     #[error(
-        "the admin login `{user}` has NOINHERIT on PostgreSQL {version}, so it can't drop \
-         temporary logins it creates: run ALTER ROLE {quoted} INHERIT, or run `dbvalet doctor {alias}`"
+        "the admin login `{}` has NOINHERIT on PostgreSQL {version}, so it can't drop \
+         temporary logins it creates: run ALTER ROLE {quoted} INHERIT, or run `dbvalet doctor {alias}`",
+        name_label(.user)
     )]
     AdminNoInherit {
         alias: DatabaseAlias,
@@ -81,12 +83,14 @@ pub enum SourceError {
         quoted: String,
         version: String,
     },
-    #[error("refusing group role `{member_of}`: {reason}")]
+    #[error("refusing group role `{}`: {reason}", name_label(.member_of))]
     DangerousRole { member_of: String, reason: String },
     #[error(
-        "the admin login `{user}` lacks SET on group role `{member_of}`, which PostgreSQL \
+        "the admin login `{}` lacks SET on group role `{}`, which PostgreSQL \
          16.16, 17.12, 18.7 and later need to hand what a write run creates to that role \
-         before dropping the login: run `dbvalet doctor {alias}`"
+         before dropping the login: run `dbvalet doctor {alias}`",
+        name_label(.user),
+        name_label(.member_of)
     )]
     AdminCannotReassign {
         alias: DatabaseAlias,
