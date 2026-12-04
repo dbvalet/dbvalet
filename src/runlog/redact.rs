@@ -10,13 +10,13 @@ const MAX_REDACT_DEPTH: usize = 4;
 
 const REDACTED_LITERAL: &str = "'[REDACTED]'";
 
-/// Keeps text through the first case-insensitive `password` or `connection` in `arg` and
-/// replaces the remainder with `[REDACTED]`. Returns whether the keyword stood at the end
+/// Redacts a command-line argument: URI passwords, then everything after the first
+/// case-insensitive `password` or `connection`. Returns whether the keyword stood at the end
 /// of `arg` (such as `--password`), meaning the next argv element should also be redacted.
 /// An argument whose continued literals or `E'…'`/`U&'…'` escapes would spell a password is
 /// replaced whole.
-pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
-    let (redacted, redact_next) = redact_after_visible_keyword(arg);
+pub(super) fn redact_command_argument(arg: &str) -> (String, bool) {
+    let (redacted, redact_next) = redact_after_visible_keyword(&redact_uri_passwords(arg));
     if decoding_could_reveal_a_secret(arg, &redacted) {
         return (REDACTED_SECRET.to_owned(), redact_next);
     }
@@ -32,7 +32,7 @@ pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
 /// closed.
 fn decoding_could_reveal_a_secret(arg: &str, redacted: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
-    let has_unicode_opening = lower.contains("u&'");
+    let has_unicode_opening = has_literal_opening(&lower, "u&'");
     if has_unicode_opening && lower.contains("uescape") {
         return true;
     }
@@ -49,7 +49,7 @@ fn decoding_could_reveal_a_secret(arg: &str, redacted: &str) -> bool {
         ]
     };
     let must_decode = [
-        lower.contains("e'") || has_unicode_opening,
+        has_literal_opening(&lower, "e'") || has_unicode_opening,
         has_unicode_opening,
         true,
     ];
@@ -65,6 +65,14 @@ fn decoding_could_reveal_a_secret(arg: &str, redacted: &str) -> bool {
             (Some(_), None) => true,
             (None, _) => must_decode,
         })
+}
+
+/// Whether `opening` (such as `e'`) appears in lowercased text where a token can start, so a
+/// word ending in `e` before a closing quote isn't taken for an `E'…'` literal.
+fn has_literal_opening(lower: &str, opening: &str) -> bool {
+    lower
+        .match_indices(opening)
+        .any(|(pos, _)| pos == 0 || !is_ident_continue(lower.as_bytes()[pos - 1]))
 }
 
 /// Splits text at every closing quote, line-break gap and opening quote that PostgreSQL would
@@ -173,7 +181,17 @@ fn uri_userinfo_password_spans(text: &str) -> Vec<Range<usize>> {
         if let Some(at) = libpq_userinfo.find('@')
             && let Some(colon) = libpq_userinfo[..at].find(':')
         {
-            spans.push(authority_start + colon + 1..authority_start + at);
+            let password = authority_start + colon + 1..authority_start + at;
+            // Across whitespace the reading may swallow another field's key, such as a conninfo
+            // `password=`, and leave that field's tail; redacting to the end covers every field.
+            let crosses_into_a_secret_field = text[password.clone()]
+                .split_once(char::is_whitespace)
+                .is_some_and(|(_, after)| contains_potential_secret_cue(after));
+            spans.push(if crosses_into_a_secret_field {
+                password.start..text.len()
+            } else {
+                password
+            });
         }
         cursor = authority_start;
     }
@@ -486,7 +504,6 @@ fn redact_literal_run(
         && let Some(escape) = uescape_character(sql, run_end)
     {
         match escape {
-            Some('\\') => {}
             Some(escape) if !pieces.iter().any(|piece| piece.contains(escape)) => {
                 kind = LiteralKind::Verbatim;
             }
@@ -2084,6 +2101,47 @@ mod tests {
         for (sql, expected) in cases {
             assert_eq!(redact_sql(sql), expected, "input: {sql}");
         }
+    }
+
+    #[test]
+    fn a_userinfo_reading_that_crosses_into_a_password_field_redacts_to_the_end() {
+        let cases = [
+            (
+                "application_name=x://u:a password=synthetic-head@synthetic-tail",
+                "application_name=x://u:[REDACTED]",
+            ),
+            (
+                "postgresql://u:a b --password synthetic-head@synthetic-tail/db",
+                "postgresql://u:[REDACTED]",
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(redact_uri_passwords(text), expected, "input: {text}");
+        }
+        assert_eq!(
+            redact_sql(
+                "SELECT dblink('application_name=x://u:a password=synthetic-head@synthetic-tail', 'SELECT 1')"
+            ),
+            "SELECT dblink('application_name=x://u:[REDACTED]', 'SELECT 1')"
+        );
+    }
+
+    #[test]
+    fn an_escaped_space_before_a_password_field_in_a_uri_masks_the_literal() {
+        assert_eq!(
+            redact_sql(
+                "SELECT dblink(E'application_name=x://u:a\\x20pass\\x77ord=synthetic-head@synthetic-tail', 'SELECT 1')"
+            ),
+            "SELECT dblink(E'[REDACTED]', 'SELECT 1')"
+        );
+    }
+
+    #[test]
+    fn an_explicit_backslash_uescape_named_in_the_body_masks_the_literal() {
+        assert_eq!(
+            redact_sql("SELECT U&'d\\0061ta' UESCAPE '\\'"),
+            "SELECT U&'[REDACTED]' UESCAPE '\\'"
+        );
     }
 
     #[test]
