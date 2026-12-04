@@ -126,24 +126,38 @@ async fn walk(
         None => ask(ask_alias).await?,
     };
     let stored_before = keychain::contains(&alias)?;
-    let replaceable = match keychain::check_replaceable(&alias) {
-        Ok(()) => true,
-        Err(err @ (KeychainError::Orphaned { .. } | KeychainError::InUse { .. })) => {
-            cliclack::log::warning(format!("Keeping the stored admin login: {err}"))
-                .map_err(prompt_failed)?;
-            false
-        }
-        Err(err) => return Err(err.into()),
-    };
     let replace = {
         let alias = alias.clone();
         move || ask_replace(&alias)
     };
-    let new_login = if stored_before && !(replaceable && ask(replace).await?) {
+    let new_login = if stored_before && !ask(replace).await? {
         None
     } else {
-        let alias = alias.clone();
-        Some(ask(move || ask_connection_string(&alias, allow_plaintext)).await?)
+        let asked = alias.clone();
+        let typed = ask(move || ask_connection_string(&asked, allow_plaintext)).await?;
+        let kept = |why: String| {
+            cliclack::log::warning(format!(
+                "Keeping the stored admin login: the new one is for another database, and {why}"
+            ))
+            .map_err(prompt_failed)
+        };
+        match keychain::check_replaceable(&alias, &typed) {
+            Ok(()) => Some(typed),
+            Err(KeychainError::Orphaned { login, .. }) => {
+                kept(format!(
+                    "the login `{login}` a killed run left is still on the stored one's, for \
+                     `dbvalet gc` to drop"
+                ))?;
+                None
+            }
+            Err(KeychainError::InUse { login, .. }) => {
+                kept(format!(
+                    "a run is still using the stored one (its login `{login}`)"
+                ))?;
+                None
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
     let admin = match &new_login {
         Some(connection_string) => keychain::check(&alias, connection_string, allow_plaintext)?,
@@ -159,7 +173,7 @@ async fn walk(
         if !stored_before && keychain::contains(&alias)? {
             return Err(SetupError::StoredMeanwhile { alias });
         }
-        keychain::check_replaceable(&alias)?;
+        keychain::check_replaceable(&alias, &connection_string)?;
         keychain::store(&alias, connection_string)?;
         cliclack::log::success(format!(
             "Stored the admin login for `{alias}` in the keychain"

@@ -235,10 +235,9 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
     match cli.command {
         Command::Login { alias } => {
-            keychain::check_replaceable(&alias)?;
             let connection_string = read_connection_string(&alias, stderr_mode)?;
             let started = Instant::now();
-            keychain::check_replaceable(&alias)?;
+            keychain::check_replaceable(&alias, &connection_string)?;
             keychain::store(&alias, connection_string)?;
             let elapsed = started.elapsed();
             let mut stdout = io::stdout().lock();

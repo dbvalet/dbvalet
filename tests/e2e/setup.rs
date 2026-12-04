@@ -73,6 +73,17 @@ pub(crate) struct SetupRun {
 /// starts in a user's echoing mode. For each step, waits until the terminal shows its text (or,
 /// when it has none, for [`KEY_GAP`] and then until a prompt reads a key), then types its keys.
 pub(crate) fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
+    answer_setup_with(dir, args, steps, |_| {})
+}
+
+/// Like [`answer_setup`], calling `before_keys` with each step's text once the terminal shows
+/// it, before typing that step's keys.
+pub(crate) fn answer_setup_with(
+    dir: &Path,
+    args: &[&str],
+    steps: &[(&str, &[u8])],
+    mut before_keys: impl FnMut(&str),
+) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
     // Read once setup has exited, for the input it left behind.
@@ -124,6 +135,7 @@ pub(crate) fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -
                 Err(_) => kill_and_fail(&mut child, &shown, &format!("never showed {text:?}")),
             }
         }
+        before_keys(text);
         master.write_all(keys).unwrap();
     }
     let status = loop {

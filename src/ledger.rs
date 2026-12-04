@@ -130,27 +130,29 @@ pub enum Dependent {
     Live { login: String },
 }
 
-/// The first entry for `alias`, if any. An entry that can't be read is an error, since it
-/// may be either.
+/// The first entry for `alias`, if any. Any entry for `alias` that can't be read is an error,
+/// even after a readable one, since it may be either.
 pub fn dependent(alias: &DatabaseAlias) -> Result<Option<Dependent>, LedgerError> {
     dependent_in(&ledger_dir()?, alias)
 }
 
 fn dependent_in(dir: &Path, alias: &DatabaseAlias) -> Result<Option<Dependent>, LedgerError> {
+    let mut first = None;
     for listed in entries(dir)? {
         if listed.alias != *alias {
             continue;
         }
         let login = listed.login.clone();
-        // An orphan's lock is released when its entry drops at the end of this arm.
-        match listed.lock() {
-            Some(State::Orphan(_)) => return Ok(Some(Dependent::Orphan { login })),
-            Some(State::Held) => return Ok(Some(Dependent::Live { login })),
+        // An orphan's lock is released when its entry drops at the end of this statement.
+        let dependent = match listed.lock() {
+            Some(State::Orphan(_)) => Dependent::Orphan { login },
+            Some(State::Held) => Dependent::Live { login },
             Some(State::Unreadable(err)) => return Err(err),
-            None => {}
-        }
+            None => continue,
+        };
+        first.get_or_insert(dependent);
     }
-    Ok(None)
+    Ok(first)
 }
 
 /// Opens, locks and reads one entry. `None` means another process holds its lock.
@@ -225,7 +227,7 @@ fn entries(dir: &Path) -> Result<Vec<Listed>, LedgerError> {
     Ok(entries)
 }
 
-fn ledger_dir() -> Result<PathBuf, LedgerError> {
+pub(crate) fn ledger_dir() -> Result<PathBuf, LedgerError> {
     state_dir()
         .map(|dir| dir.join("ledger"))
         .ok_or(LedgerError::NoStateDirectory)
@@ -306,6 +308,19 @@ mod tests {
             )),
             "{err}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_an_error_even_beside_a_readable_one() {
+        let dir = ledger_with_entry("unreadable-beside", "app.dbvalet_abcdefghijklmnop");
+        let unreadable = dir.join("app.dbvalet_bbbbbbbbbbbbbbbb");
+        fs::write(&unreadable, WRITABLE).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = dependent_in(&dir, &app());
+
+        assert!(result.is_err(), "{result:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

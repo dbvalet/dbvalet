@@ -128,6 +128,14 @@ impl Endpoint {
             _ => vec![&self.host],
         }
     }
+
+    /// Whether `other` names the same host, port and database. Hostnames ignore case, as DNS
+    /// does; database names don't, as PostgreSQL's don't. TLS settings don't count.
+    pub fn same_database(&self, other: &Endpoint) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
+            && self.database == other.database
+    }
 }
 
 pub(crate) fn is_valid_host(host: &str) -> bool {
@@ -190,6 +198,20 @@ mod tests {
         assert_eq!(with_plaintext("LOCALHOST").unwrap().tls(), &Tls::Plaintext);
         assert_eq!(with_plaintext("127.0.0.1").unwrap().tls(), &Tls::Plaintext);
         assert_eq!(with_plaintext("::1").unwrap().tls(), &Tls::Plaintext);
+    }
+
+    #[test]
+    fn the_same_database_is_its_host_in_any_case_its_port_and_its_database() {
+        let endpoint = |host: &str, port, database: &str| {
+            Endpoint::new(host.to_owned(), port, database.to_owned(), false).unwrap()
+        };
+        let stored = endpoint("db.example.com", 5432, "app");
+
+        assert!(stored.same_database(&endpoint("DB.Example.COM", 5432, "app")));
+        assert!(!stored.same_database(&endpoint("db2.example.com", 5432, "app")));
+        assert!(!stored.same_database(&endpoint("db.example.com", 5433, "app")));
+        assert!(!stored.same_database(&endpoint("db.example.com", 5432, "App")));
+        assert!(!stored.same_database(&endpoint("db.example.com", 5432, "other")));
     }
 
     #[test]
