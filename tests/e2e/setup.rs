@@ -19,16 +19,16 @@ use crate::support::{DBVALET, doctor, login, run_in, superuser_sql, text};
 
 /// How long a wizard run may take from spawn to exit.
 const SETUP_RUN_LIMIT: Duration = Duration::from_secs(60);
-const ENTER: &[u8] = b"\r";
-const ESCAPE: &[u8] = b"\x1b";
-const UP_SPACE_ENTER: &[u8] = b"\x1b[A \r";
-const REPLACE_QUESTION: &str = "Type `replace` to replace it";
+pub(crate) const ENTER: &[u8] = b"\r";
+pub(crate) const ESCAPE: &[u8] = b"\x1b";
+pub(crate) const UP_SPACE_ENTER: &[u8] = b"\x1b[A \r";
+pub(crate) const REPLACE_QUESTION: &str = "Type `replace` to replace it";
 /// How long a step with no text to wait for pauses, as a person would between keys.
 const KEY_GAP: Duration = Duration::from_millis(50);
 
 /// Creates the superuser login `name` with password `pw-<name>`, a database `name` it owns
 /// holding a `billing` schema beside `public`, and an empty project directory.
-fn admin_with_two_schemas(name: &str) -> PathBuf {
+pub(crate) fn admin_with_two_schemas(name: &str) -> PathBuf {
     superuser_sql(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
     superuser_sql(&format!(
         "DROP ROLE IF EXISTS {name};
@@ -47,7 +47,7 @@ fn admin_with_two_schemas(name: &str) -> PathBuf {
     dir
 }
 
-fn url(name: &str) -> String {
+pub(crate) fn url(name: &str) -> String {
     format!("postgresql://{name}:pw-{name}@localhost:5432/{name}\r")
 }
 
@@ -62,9 +62,9 @@ fn reader_entry(name: &str) -> String {
 }
 
 /// What a wizard run on a terminal showed, and how it ended.
-struct SetupRun {
-    status: ExitStatus,
-    terminal: String,
+pub(crate) struct SetupRun {
+    pub(crate) status: ExitStatus,
+    pub(crate) terminal: String,
     /// Typed input setup left unread, which the shell would read next.
     unread: Vec<u8>,
 }
@@ -72,7 +72,18 @@ struct SetupRun {
 /// Runs `dbvalet setup <args>` in `dir` with stdin, stdout and stderr on one terminal, which
 /// starts in a user's echoing mode. For each step, waits until the terminal shows its text (or,
 /// when it has none, for [`KEY_GAP`] and then until a prompt reads a key), then types its keys.
-fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
+pub(crate) fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun {
+    answer_setup_with(dir, args, steps, |_| {})
+}
+
+/// Like [`answer_setup`], calling `before_keys` with each step's text once the terminal shows
+/// it, before typing that step's keys.
+pub(crate) fn answer_setup_with(
+    dir: &Path,
+    args: &[&str],
+    steps: &[(&str, &[u8])],
+    mut before_keys: impl FnMut(&str),
+) -> SetupRun {
     let deadline = Instant::now() + SETUP_RUN_LIMIT;
     let pty = nix::pty::openpty(None, None).unwrap();
     // Read once setup has exited, for the input it left behind.
@@ -124,6 +135,7 @@ fn answer_setup(dir: &Path, args: &[&str], steps: &[(&str, &[u8])]) -> SetupRun 
                 Err(_) => kill_and_fail(&mut child, &shown, &format!("never showed {text:?}")),
             }
         }
+        before_keys(text);
         master.write_all(keys).unwrap();
     }
     let status = loop {

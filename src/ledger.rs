@@ -121,6 +121,40 @@ pub fn list() -> Result<Vec<Listed>, LedgerError> {
     entries(&ledger_dir()?)
 }
 
+/// A ledger entry for an alias, whose login only that alias's stored admin login can drop.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dependent {
+    /// Its run has ended without dropping the login; the next sweep drops it.
+    Orphan { login: String },
+    /// Its run is still going, or a sweep holds it.
+    Live { login: String },
+}
+
+/// The first entry for `alias`, if any. Any entry for `alias` that can't be read is an error,
+/// even after a readable one, since it may be either.
+pub fn dependent(alias: &DatabaseAlias) -> Result<Option<Dependent>, LedgerError> {
+    dependent_in(&ledger_dir()?, alias)
+}
+
+fn dependent_in(dir: &Path, alias: &DatabaseAlias) -> Result<Option<Dependent>, LedgerError> {
+    let mut first = None;
+    for listed in entries(dir)? {
+        if listed.alias != *alias {
+            continue;
+        }
+        let login = listed.login.clone();
+        // An orphan's lock is released when its entry drops at the end of this statement.
+        let dependent = match listed.lock() {
+            Some(State::Orphan(_)) => Dependent::Orphan { login },
+            Some(State::Held) => Dependent::Live { login },
+            Some(State::Unreadable(err)) => return Err(err),
+            None => continue,
+        };
+        first.get_or_insert(dependent);
+    }
+    Ok(first)
+}
+
 /// Opens, locks and reads one entry. `None` means another process holds its lock.
 fn lock(path: &Path, login: &str) -> Result<Option<Entry>, LedgerError> {
     let mut file =
@@ -193,7 +227,7 @@ fn entries(dir: &Path) -> Result<Vec<Listed>, LedgerError> {
     Ok(entries)
 }
 
-fn ledger_dir() -> Result<PathBuf, LedgerError> {
+pub(crate) fn ledger_dir() -> Result<PathBuf, LedgerError> {
     state_dir()
         .map(|dir| dir.join("ledger"))
         .ok_or(LedgerError::NoStateDirectory)
@@ -204,5 +238,104 @@ fn io_error(action: &'static str, path: &Path, reason: io::Error) -> LedgerError
         action,
         path: path.to_owned(),
         reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const LOGIN: &str = "dbvalet_abcdefghijklmnop";
+
+    fn ledger_with_entry(name: &str, entry: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dbvalet-ledger-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(entry), WRITABLE).unwrap();
+        dir
+    }
+
+    fn app() -> DatabaseAlias {
+        "app".parse().unwrap()
+    }
+
+    #[test]
+    fn an_entry_whose_run_has_ended_is_an_orphan_depending_on_the_alias() {
+        let dir = ledger_with_entry("orphan", "app.dbvalet_abcdefghijklmnop");
+
+        let dependent = dependent_in(&dir, &app()).unwrap();
+
+        assert_eq!(
+            dependent,
+            Some(Dependent::Orphan {
+                login: LOGIN.to_owned()
+            })
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_entry_another_holder_has_locked_is_a_live_run_depending_on_the_alias() {
+        let dir = ledger_with_entry("live", "app.dbvalet_abcdefghijklmnop");
+        let held = File::open(dir.join("app.dbvalet_abcdefghijklmnop")).unwrap();
+        held.lock().unwrap();
+
+        let dependent = dependent_in(&dir, &app()).unwrap();
+
+        assert_eq!(
+            dependent,
+            Some(Dependent::Live {
+                login: LOGIN.to_owned()
+            })
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_entry_that_cant_be_read_is_an_error() {
+        let dir = ledger_with_entry("unreadable", "app.dbvalet_abcdefghijklmnop");
+        let entry = dir.join("app.dbvalet_abcdefghijklmnop");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = dependent_in(&dir, &app()).unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(&format!(
+                "couldn't read the ledger entry {}",
+                entry.display()
+            )),
+            "{err}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_an_error_even_beside_a_readable_one() {
+        let dir = ledger_with_entry("unreadable-beside", "app.dbvalet_abcdefghijklmnop");
+        let unreadable = dir.join("app.dbvalet_bbbbbbbbbbbbbbbb");
+        fs::write(&unreadable, WRITABLE).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = dependent_in(&dir, &app());
+
+        assert!(result.is_err(), "{result:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_aliass_entry_doesnt_depend_on_this_alias() {
+        let dir = ledger_with_entry("other", "billing.dbvalet_abcdefghijklmnop");
+
+        assert_eq!(dependent_in(&dir, &app()).unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_ledger_that_doesnt_exist_has_nothing_depending_on_the_alias() {
+        let dir = std::env::temp_dir().join(format!("dbvalet-ledger-none-{}", std::process::id()));
+
+        assert_eq!(dependent_in(&dir, &app()).unwrap(), None);
     }
 }
