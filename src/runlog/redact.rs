@@ -895,7 +895,7 @@ fn redact_conninfo_passwords(text: &str) -> String {
 }
 
 fn quoted_string_prefix(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
-    match bytes[pos] {
+    match *bytes.get(pos)? {
         b'\'' => Some((1, false)),
         b'E' | b'e' if bytes.get(pos + 1) == Some(&b'\'') => Some((2, true)),
         b'N' | b'n' if bytes.get(pos + 1) == Some(&b'\'') => Some((2, false)),
@@ -2067,6 +2067,23 @@ mod tests {
             redact_sql("SELECT dblink(U&'host=h pass!0077ord=synthetic-pw' UESCAPE E'\\x21', 'x')"),
             "SELECT dblink(U&'[REDACTED]' UESCAPE E'\\x21', 'x')"
         );
+    }
+
+    #[test]
+    fn a_uescape_clause_cut_off_at_the_end_of_the_text_masks_the_literal() {
+        let cases = [
+            (
+                "SELECT U&'d!0061t' UESCAPE",
+                "SELECT U&'[REDACTED]' UESCAPE",
+            ),
+            (
+                "SELECT U&'d!0061t' UESCAPE ",
+                "SELECT U&'[REDACTED]' UESCAPE ",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
     }
 
     #[test]
