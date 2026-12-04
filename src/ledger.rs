@@ -20,7 +20,7 @@ const STATE_DIRECTORY_MODE: u32 = 0o700;
 pub enum LedgerError {
     #[error("can't find the state directory: set HOME or XDG_STATE_HOME")]
     NoStateDirectory,
-    #[error("couldn't {action} {}: {reason}", path.display())]
+    #[error("couldn't {action} {}: {reason}", crate::runlog::name_label(.path))]
     Io {
         action: &'static str,
         path: PathBuf,

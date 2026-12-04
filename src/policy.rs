@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::DatabaseAlias;
 use crate::config::{Config, DatabasePolicy, RoleGrant};
+use crate::runlog::name_label;
 
 /// A database's max_ttl when dbvalet.toml doesn't set `max_ttl_minutes`: 480 minutes.
 pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(480 * 60);
@@ -19,7 +20,11 @@ pub enum PolicyError {
         alias: DatabaseAlias,
         aliases: String,
     },
-    #[error("the role `{role}` isn't allowed for `{alias}`: dbvalet.toml allows {allowed}")]
+    #[error(
+        "the role `{}` isn't allowed for `{alias}`: dbvalet.toml allows {}",
+        name_label(.role),
+        name_label(.allowed)
+    )]
     RoleNotAllowed {
         role: String,
         alias: DatabaseAlias,
@@ -231,5 +236,21 @@ mod tests {
             MINUTE * 15,
         );
         assert_eq!(expiry, at_minute(25));
+    }
+
+    #[test]
+    fn an_unlisted_role_is_refused_with_the_names_escaped() {
+        let config = parse_for_test(
+            r#"
+            [databases.app.roles]
+            "k\u001B[2J\n\tx" = { member_of = "dbvalet_reader", read_only = true }
+            "#,
+        );
+        let (_, policy) = choose_database(&config, None).unwrap();
+        let err = choose_role(&alias("app"), policy, "w\x1b[2Jr").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r"the role `w\u{1b}[2Jr` isn't allowed for `app`: dbvalet.toml allows k\u{1b}[2J\u{a}\u{9}x"
+        );
     }
 }

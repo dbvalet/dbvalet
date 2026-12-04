@@ -18,6 +18,7 @@ use super::{
 use crate::config::RoleGrant;
 use crate::keychain::AdminLogin;
 use crate::ledger::{self, State};
+use crate::runlog::name_label;
 use crate::tls;
 use crate::{DatabaseAlias, LOGIN_PREFIX, RUN_ID_BYTES, is_login_name, random_base32};
 
@@ -314,7 +315,7 @@ impl DirectSource {
             GroupRoleStatus::Safe => {}
             GroupRoleStatus::Missing => {
                 return Err(SourceError::CreateLogin {
-                    reason: format!("group role `{member_of}` doesn't exist"),
+                    reason: format!("group role `{}` doesn't exist", name_label(member_of)),
                 });
             }
             GroupRoleStatus::Dangerous(reason) => {
@@ -333,7 +334,7 @@ impl DirectSource {
             {
                 None => {
                     return Err(SourceError::CreateLogin {
-                        reason: format!("group role `{member_of}` doesn't exist"),
+                        reason: format!("group role `{}` doesn't exist", name_label(member_of)),
                     });
                 }
                 Some(AdminGrants {
@@ -506,7 +507,7 @@ fn create_failed_redacting(err: tokio_postgres::Error, password: &SecretString) 
     let reason = match err.as_db_error() {
         Some(db) => format!(
             "{} (SQLSTATE {})",
-            redact_secret(db.message(), password),
+            name_label(redact_secret(db.message(), password)),
             db.code().code()
         ),
         None => "the connection to PostgreSQL ended before it answered".to_owned(),
@@ -841,7 +842,7 @@ fn check_mint_prerequisites(
         return Err(SourceError::AdminNoInherit {
             alias: alias.clone(),
             user: user.to_owned(),
-            quoted: quote_ident(user),
+            quoted: sql_ident(user),
             version: version.to_owned(),
         });
     }
@@ -1145,10 +1146,15 @@ fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The server's message and SQLSTATE: admin SQL errors never quote the statement text.
+/// The server's message, escaped, and SQLSTATE: admin SQL errors never quote the statement
+/// text, but the message can quote a name a role chose.
 fn describe_sql_error(err: &tokio_postgres::Error) -> String {
     match err.as_db_error() {
-        Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
+        Some(db) => format!(
+            "{} (SQLSTATE {})",
+            name_label(db.message()),
+            db.code().code()
+        ),
         None => "the connection to PostgreSQL ended before it answered".to_owned(),
     }
 }
@@ -1394,6 +1400,39 @@ mod tests {
                 &plain,
             ),
             "rejected [REDACTED] twice: [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn a_noinherit_admin_named_with_terminal_controls_is_refused_escaped_with_sql_naming_it_exactly()
+     {
+        let err =
+            check_mint_prerequisites(&alias(), "ad\x1b[2J\n\tmin", "15.4", 150004, false, false)
+                .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"the admin login `ad\u{1b}[2J\u{a}\u{9}min` has NOINHERIT on PostgreSQL 15.4, so it can't drop temporary logins it creates: run ALTER ROLE U&"ad\001B[2J\000A\0009min" INHERIT, or run `dbvalet doctor app`"#
+        );
+    }
+
+    #[test]
+    fn refusals_naming_roles_with_terminal_controls_show_them_escaped() {
+        let dangerous = SourceError::DangerousRole {
+            member_of: "g\x1b[2J\nrp".to_owned(),
+            reason: "has SUPERUSER".to_owned(),
+        };
+        let cannot_reassign = SourceError::AdminCannotReassign {
+            alias: alias(),
+            user: "ad\x1b[2J\n\tmin".to_owned(),
+            member_of: "g\x1b[2J\nrp".to_owned(),
+        };
+        assert_eq!(
+            dangerous.to_string(),
+            r"refusing group role `g\u{1b}[2J\u{a}rp`: has SUPERUSER"
+        );
+        assert_eq!(
+            cannot_reassign.to_string(),
+            r"the admin login `ad\u{1b}[2J\u{a}\u{9}min` lacks SET on group role `g\u{1b}[2J\u{a}rp`, which PostgreSQL 16.16, 17.12, 18.7 and later need to hand what a write run creates to that role before dropping the login: run `dbvalet doctor app`"
         );
     }
 }

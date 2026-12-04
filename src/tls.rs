@@ -35,25 +35,25 @@ use crate::endpoint::{Endpoint, Tls, TrustRoot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
-    #[error("couldn't read the sslrootcert file `{path}`: {source}")]
+    #[error("couldn't read the sslrootcert file `{}`: {source}", crate::runlog::name_label(.path))]
     ReadRootCert {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("the sslrootcert file `{path}` isn't a regular file")]
+    #[error("the sslrootcert file `{}` isn't a regular file", crate::runlog::name_label(.path))]
     RootCertNotAFile { path: PathBuf },
-    #[error("the sslrootcert file `{path}` is larger than {limit} bytes")]
+    #[error("the sslrootcert file `{}` is larger than {limit} bytes", crate::runlog::name_label(.path))]
     RootCertTooLarge { path: PathBuf, limit: u64 },
-    #[error("the sslrootcert file `{path}` isn't valid PEM")]
+    #[error("the sslrootcert file `{}` isn't valid PEM", crate::runlog::name_label(.path))]
     InvalidRootCertPem { path: PathBuf },
-    #[error("the sslrootcert file `{path}` contains an invalid CA certificate: {source}")]
+    #[error("the sslrootcert file `{}` contains an invalid CA certificate: {source}", crate::runlog::name_label(.path))]
     InvalidRootCertificate {
         path: PathBuf,
         #[source]
         source: rustls::Error,
     },
-    #[error("the sslrootcert file `{path}` contains no usable CA certificates")]
+    #[error("the sslrootcert file `{}` contains no usable CA certificates", crate::runlog::name_label(.path))]
     EmptyRootCert { path: PathBuf },
     #[error("couldn't initialise the OS TLS trust store: {0}")]
     PlatformVerifier(#[source] rustls::Error),
@@ -177,7 +177,7 @@ pub fn describe_rustls_error(endpoint: &Endpoint, err: &rustls::Error) -> String
                 .to_owned(),
             Some(path) => format!(
                 "TLS certificate isn't trusted by the CA file at `{}` (sslrootcert)",
-                path.display()
+                crate::runlog::name_label(path)
             ),
         },
         rustls::Error::InvalidCertificate(
@@ -197,7 +197,7 @@ pub fn describe_rustls_error(endpoint: &Endpoint, err: &rustls::Error) -> String
             ),
             Some(path) => format!(
                 "TLS certificate verification failed against `{}` ({other})",
-                path.display()
+                crate::runlog::name_label(path)
             ),
         },
         other => format!("TLS handshake failed: {other}"),

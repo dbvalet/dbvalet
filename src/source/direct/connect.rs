@@ -7,7 +7,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 
-use super::{ADMIN_CONNECT_TIMEOUT, describe_sql_error, quote_ident};
+use super::{ADMIN_CONNECT_TIMEOUT, describe_sql_error, sql_ident};
 use crate::DatabaseAlias;
 use crate::endpoint::{ChannelBinding, Tls};
 use crate::keychain::AdminLogin;
@@ -126,7 +126,7 @@ fn describe_db_connect_error(
     code: &SqlState,
     server_message: &str,
 ) -> String {
-    let quoted = quote_ident(user);
+    let quoted = sql_ident(user);
     if *code == SqlState::INVALID_PASSWORD {
         return format!(
             "password authentication failed: run `dbvalet login {alias}` again with the \
@@ -221,5 +221,29 @@ mod tests {
         assert!(missing_db.contains("dbvalet login app"));
         assert!(missing_db.contains("defaults to the user name"));
         assert!(!missing_db.contains("leaked-raw"));
+    }
+
+    #[test]
+    fn connect_advice_for_a_user_named_with_terminal_controls_alters_the_exact_role() {
+        let wrong_pw = describe_db_connect_error(
+            &alias(),
+            "ad\x1b[2J\n\tmin",
+            &SqlState::INVALID_PASSWORD,
+            "",
+        );
+        assert_eq!(
+            wrong_pw,
+            r#"password authentication failed: run `dbvalet login app` again with the right password, or as a superuser run ALTER ROLE U&"ad\001B[2J\000A\0009min" VALID UNTIL 'infinity'"#
+        );
+        let nologin = describe_db_connect_error(
+            &alias(),
+            "ad\x1b[2J\n\tmin",
+            &SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+            "role is not permitted to log in",
+        );
+        assert_eq!(
+            nologin,
+            r#"role isn't permitted to log in: as a superuser, run ALTER ROLE U&"ad\001B[2J\000A\0009min" LOGIN"#
+        );
     }
 }

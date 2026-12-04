@@ -79,7 +79,7 @@ pub enum KeychainError {
          drop it, then try again. If that database is gone for good, delete the `{alias}.*` \
          files in {}: dbvalet then stops trying to drop those logins, and each expires at its \
          VALID UNTIL",
-        ledger.display()
+        crate::runlog::name_label(.ledger)
     )]
     Orphaned {
         alias: DatabaseAlias,

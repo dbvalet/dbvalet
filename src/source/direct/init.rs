@@ -9,7 +9,7 @@ use super::{
 };
 use crate::DatabaseAlias;
 use crate::keychain::AdminLogin;
-use crate::runlog::{name_label, sanitize_single_line};
+use crate::runlog::name_label;
 
 /// A concurrent `init` may create the role between the check and the create, so a duplicate
 /// counts as success. The admin's membership comes from `createrole_self_grant` on 16+.
@@ -52,8 +52,9 @@ pub enum InitError {
     )]
     ReaderCanLogin,
     #[error(
-        "`{user}` lacks {missing} on dbvalet_reader: ask a superuser, or a role holding \
-         ADMIN OPTION on it, to run {fix}"
+        "`{}` lacks {missing} on dbvalet_reader: ask a superuser, or a role holding \
+         ADMIN OPTION on it, to run {fix}",
+        name_label(.user)
     )]
     AdminLacksRights {
         user: String,
@@ -361,9 +362,8 @@ fn user_schemas(mut names: Vec<String>) -> Vec<String> {
 }
 
 fn sql_failed(err: tokio_postgres::Error) -> InitError {
-    // The server's message can quote a schema's name.
     InitError::Sql {
-        reason: sanitize_single_line(&describe_sql_error(&err)),
+        reason: describe_sql_error(&err),
     }
 }
 
@@ -452,6 +452,19 @@ mod tests {
                  GRANT SELECT ON TABLES TO dbvalet_reader;"
             ),
             "{sql}"
+        );
+    }
+
+    #[test]
+    fn an_admin_lacking_rights_is_named_escaped() {
+        let err = InitError::AdminLacksRights {
+            user: "ad\x1b[2J\n\tmin".to_owned(),
+            missing: "SET".to_owned(),
+            fix: "GRANT …".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            r"`ad\u{1b}[2J\u{a}\u{9}min` lacks SET on dbvalet_reader: ask a superuser, or a role holding ADMIN OPTION on it, to run GRANT …"
         );
     }
 }

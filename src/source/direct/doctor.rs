@@ -7,12 +7,13 @@ use tokio_postgres::Client;
 
 use super::{
     CREATEROLE_SELF_GRANT_VERSION_NUM, GroupRoleStatus, MINIMUM_SERVER_VERSION_NUM, connect,
-    inspect_group_role, quote_ident, read_admin_grants,
+    inspect_group_role, read_admin_grants, sql_ident,
 };
 use crate::DatabaseAlias;
 use crate::config::RoleGrant;
 use crate::endpoint::{Endpoint, Tls, TrustRoot};
 use crate::keychain;
+use crate::runlog::name_label;
 
 /// One line of `dbvalet doctor`'s report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,19 +60,19 @@ pub async fn doctor(
     ))];
 
     let user = admin.user();
+    let shown_user = name_label(user);
+    let endpoint = name_label(admin.endpoint().to_string());
     let client = match connect(alias, &admin).await {
         Ok(client) => client,
         Err(reason) => {
             checks.push(Check::failed(format!(
-                "`{user}` can't connect to {}: {reason}",
-                admin.endpoint()
+                "`{shown_user}` can't connect to {endpoint}: {reason}"
             )));
             return checks;
         }
     };
     checks.push(Check::passed(format!(
-        "`{user}` connects to {}",
-        admin.endpoint()
+        "`{shown_user}` connects to {endpoint}"
     )));
     checks.push(tls_check(admin.endpoint()));
 
@@ -83,8 +84,9 @@ pub async fn doctor(
             for (role_name, grant) in roles {
                 let check_failed = |err: tokio_postgres::Error| {
                     Check::failed(format!(
-                        "can't check role `{role_name}` (`{}`): {}",
-                        grant.member_of,
+                        "can't check role `{}` (`{}`): {}",
+                        name_label(role_name),
+                        name_label(&grant.member_of),
                         describe_query_error(&err)
                     ))
                 };
@@ -121,7 +123,7 @@ pub async fn doctor(
             }
         }
         Err(err) => checks.push(Check::failed(format!(
-            "can't read the rights of `{user}`: {}",
+            "can't read the rights of `{shown_user}`: {}",
             describe_query_error(&err)
         ))),
     }
@@ -129,6 +131,8 @@ pub async fn doctor(
 }
 
 fn group_role_check(role_name: &str, member_of: &str, status: GroupRoleStatus) -> Check {
+    let role_name = name_label(role_name);
+    let member_of = name_label(member_of);
     match status {
         GroupRoleStatus::Safe => Check::passed(format!(
             "role `{role_name}` (`{member_of}`) has no dangerous attributes or memberships"
@@ -150,8 +154,11 @@ fn group_grant_checks(
     admin: bool,
     set: Option<bool>,
 ) -> Vec<Check> {
-    let group = quote_ident(member_of);
-    let quoted_user = quote_ident(user);
+    let group = sql_ident(member_of);
+    let quoted_user = sql_ident(user);
+    let user = name_label(user);
+    let role_name = name_label(role_name);
+    let member_of = name_label(member_of);
     let mut checks = vec![if admin {
         Check::passed(format!(
             "`{user}` holds ADMIN on role `{role_name}` (`{member_of}`)"
@@ -219,7 +226,7 @@ fn tls_check(endpoint: &Endpoint) -> Check {
         }
         Tls::VerifyFull(TrustRoot::PemFile(path)) => Check::passed(format!(
             "TLS verify-full using sslrootcert `{}`",
-            path.display()
+            name_label(path)
         )),
         Tls::Plaintext => Check::passed("plaintext on localhost (--allow-plaintext)".to_owned()),
     }
@@ -237,12 +244,13 @@ fn version_check(rights: &Rights) -> Check {
 }
 
 pub(super) fn create_role_check(user: &str, rights: &Rights) -> Check {
+    let quoted = sql_ident(user);
+    let user = name_label(user);
     if rights.superuser {
         Check::passed(format!("`{user}` is a superuser"))
     } else if rights.create_role {
         Check::passed(format!("`{user}` has CREATEROLE"))
     } else {
-        let quoted = quote_ident(user);
         Check::failed(format!(
             "`{user}` has neither SUPERUSER nor CREATEROLE: as a superuser, \
              run ALTER ROLE {quoted} CREATEROLE, or use your provider's admin login"
@@ -251,6 +259,8 @@ pub(super) fn create_role_check(user: &str, rights: &Rights) -> Check {
 }
 
 fn end_sessions_check(user: &str, rights: &Rights) -> Check {
+    let quoted = sql_ident(user);
+    let user = name_label(user);
     if rights.superuser {
         return Check::passed(format!(
             "`{user}` can end other roles' sessions, as a superuser"
@@ -261,7 +271,6 @@ fn end_sessions_check(user: &str, rights: &Rights) -> Check {
             "`{user}` can end other roles' sessions, through pg_signal_backend"
         ));
     }
-    let quoted = quote_ident(user);
     if rights.create_role {
         if rights.server_version_num >= CREATEROLE_SELF_GRANT_VERSION_NUM {
             return Check::passed(format!(
@@ -668,6 +677,110 @@ mod tests {
                  is a member of `pg_execute_server_program` (built-in pg_* role)"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn an_admin_named_with_terminal_controls_is_shown_escaped_and_altered_by_its_exact_name() {
+        let check = create_role_check("ad\x1b[2J\n\tmin", &pg("16.4", 160004));
+        assert_eq!(
+            check.message,
+            r#"`ad\u{1b}[2J\u{a}\u{9}min` has neither SUPERUSER nor CREATEROLE: as a superuser, run ALTER ROLE U&"ad\001B[2J\000A\0009min" CREATEROLE, or use your provider's admin login"#
+        );
+    }
+
+    #[test]
+    fn a_superuser_named_with_terminal_controls_is_shown_escaped() {
+        let check = create_role_check(
+            "ad\x1b[2J\n\tmin",
+            &Rights {
+                superuser: true,
+                ..pg("16.4", 160004)
+            },
+        );
+        assert_eq!(check.message, r"`ad\u{1b}[2J\u{a}\u{9}min` is a superuser");
+    }
+
+    #[test]
+    fn a_noinherit_admin_named_with_terminal_controls_is_told_sql_naming_its_exact_role() {
+        let check = end_sessions_check(
+            "ad\x1b[2J\n\tmin",
+            &Rights {
+                inherit: false,
+                ..pg("15.20", 150020)
+            },
+        );
+        assert_eq!(
+            check.message,
+            r#"`ad\u{1b}[2J\u{a}\u{9}min` can't end other roles' sessions: as a superuser, run ALTER ROLE U&"ad\001B[2J\000A\0009min" CREATEROLE INHERIT, or GRANT pg_signal_backend TO U&"ad\001B[2J\000A\0009min" and ALTER ROLE U&"ad\001B[2J\000A\0009min" INHERIT"#
+        );
+    }
+
+    #[test]
+    fn a_noinherit_createrole_admin_named_with_terminal_controls_is_told_sql_naming_its_exact_role()
+    {
+        let check = end_sessions_check(
+            "ad\x1b[2J\n\tmin",
+            &Rights {
+                create_role: true,
+                inherit: false,
+                ..pg("15.20", 150020)
+            },
+        );
+        assert_eq!(
+            check.message,
+            r#"`ad\u{1b}[2J\u{a}\u{9}min` can't end the sessions of logins it creates because it has NOINHERIT: run ALTER ROLE U&"ad\001B[2J\000A\0009min" INHERIT"#
+        );
+    }
+
+    #[test]
+    fn group_grant_advice_for_names_with_terminal_controls_is_escaped_and_names_the_exact_roles() {
+        let checks = group_grant_checks(
+            "ad\x1b[2J\n\tmin",
+            "k\x1b[2J\n\tx",
+            "g\nrp",
+            false,
+            Some(false),
+        );
+        assert_eq!(
+            checks,
+            vec![
+                Check::failed(
+                    r#"`ad\u{1b}[2J\u{a}\u{9}min` doesn't hold ADMIN on role `k\u{1b}[2J\u{a}\u{9}x` (`g\u{a}rp`): as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH ADMIN OPTION"#
+                        .to_owned()
+                ),
+                Check::failed(
+                    r#"`ad\u{1b}[2J\u{a}\u{9}min` lacks SET on `g\u{a}rp`, which PostgreSQL 16.16, 17.12, 18.7 and later need to hand what role `k\u{1b}[2J\u{a}\u{9}x`'s logins create to it: as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH SET TRUE"#
+                        .to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_role_key_and_group_with_terminal_controls_are_shown_escaped() {
+        assert_eq!(
+            group_role_check("k\x1b[2J\n\tx", "g\nrp", GroupRoleStatus::Missing),
+            Check::failed(
+                r"role `k\u{1b}[2J\u{a}\u{9}x` (`g\u{a}rp`) doesn't exist in PostgreSQL".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn an_sslrootcert_path_with_terminal_controls_is_shown_escaped() {
+        let endpoint = Endpoint::with_tls_options(
+            "db.example.com".to_owned(),
+            5432,
+            "app".to_owned(),
+            false,
+            TrustRoot::PemFile(std::path::PathBuf::from("/etc/ssl/ca\u{202E}mep.pem")),
+            ChannelBinding::Prefer,
+        )
+        .unwrap();
+        assert_eq!(
+            tls_check(&endpoint).message,
+            r"TLS verify-full using sslrootcert `/etc/ssl/ca\u{202e}mep.pem`"
         );
     }
 }
