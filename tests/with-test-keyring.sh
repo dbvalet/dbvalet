@@ -8,8 +8,9 @@
 #
 # gnome-keyring-daemon 50 can abort on a GLib error when a client goes away mid-call, and no
 # fixed version is packaged. So once per run, a command that such a crash interrupted re-runs
-# against a restarted daemon, without the tests that had passed. It isn't re-run if a test
-# failed before the daemon's fatal error, or if nothing shows that the daemon crashed.
+# against a restarted daemon, without the tests that had passed. It isn't re-run unless the
+# daemon aborted (SIGABRT) after logging a fatal error, with no test failed before that error
+# and the command still running.
 set -euo pipefail
 
 KEYRING_READY_SECONDS=30
@@ -17,9 +18,6 @@ KEYRING_POLL_SECONDS=2
 DBUS_REPLY_MILLISECONDS=5000
 SUITE_STOP_SECONDS=10
 OUTPUT_SYNC_SECONDS=5
-# GLib's fatal messages: "Domain-ERROR **: ..." and "Domain:ERROR:file:line:...". GLib
-# aborts right after one, so a test that fails after it was broken by the crash.
-KEYRING_FATAL_ERROR=': ERROR [*][*]:|-ERROR [*][*]:|:ERROR:'
 
 # The daemon's stderr and every command's output go through one pipe, so this log has them in
 # the order they were written.
@@ -99,7 +97,8 @@ wait_until_collection_locks() {
 # holds everything written before it. Fails if tee doesn't catch up in time.
 sync_output() {
     local deadline=$((SECONDS + OUTPUT_SYNC_SECONDS))
-    printf '%s\n' "$1" >&"$output"
+    # Under timeout, because the write blocks while the pipe is full.
+    printf '%s\n' "$1" | timeout "$OUTPUT_SYNC_SECONDS" cat >&"$output" || return 1
     until grep -qxF -- "$1" "$output_log"; do
         ((SECONDS < deadline)) || return 1
         sleep 0.1
@@ -107,9 +106,13 @@ sync_output() {
 }
 
 # Stops the command's process group, killing what's left of it after SUITE_STOP_SECONDS, and
-# sets $suite_status to the command's exit status.
+# sets $suite_status to the command's exit status and $suite_was_running to whether it hadn't
+# already exited. A command that had already exited keeps its own status, even 137 or 143.
 stop_suite() {
-    local deadline=$((SECONDS + SUITE_STOP_SECONDS))
+    local deadline=$((SECONDS + SUITE_STOP_SECONDS)) state=
+    read -r state < <(ps -o stat= -p "$suite") || true
+    suite_was_running=false
+    [[ $state == [!Z]* ]] && suite_was_running=true
     kill -TERM -- "$suite" "-$suite" 2>/dev/null || true
     while kill -0 -- "-$suite" 2>/dev/null && ((SECONDS < deadline)); do
         sleep 0.1
@@ -133,9 +136,9 @@ run_watched() {
     wait_until_collection_locks &
     watcher=$!
     status=0
-    # Left empty if wait returns without a PID, so no branch below takes it for one.
-    ended=
     wait -n -p ended "$keyring" "$watcher" "$suite" || status=$?
+    # wait unsets $ended first, and leaves it unset if it returns without a PID.
+    ended=${ended-}
     kill "$watcher" 2>/dev/null || true
     suite_status=$status
     if [[ $ended != "$suite" ]]; then
@@ -156,12 +159,21 @@ keyring_exit_reason() {
 
 # Prints why the command that the daemon's exit interrupted mustn't be re-run, or nothing.
 why_not_rerun() {
-    if ((suite_status != 128 + 15 && suite_status != 128 + 9)); then
+    if ((status != 128 + 6)); then
+        echo "the test keyring ended with $(keyring_exit_reason), not SIGABRT"
+    elif ! $suite_was_running || ((suite_status != 128 + 15 && suite_status != 128 + 9)); then
         echo "it had already ended (exit status $suite_status)"
     elif ! $output_synced; then
         echo "its output didn't reach the log within $OUTPUT_SYNC_SECONDS seconds"
     else
-        awk -v start="$start_mark" -v end="$end_mark" -v fatal="$KEYRING_FATAL_ERROR" '
+        # GLib's fatal lines, each at the start of a line: g_error's, with our daemon's PID, and a
+        # failed assertion's. GLib aborts right after one, so a test that fails after it counts as
+        # broken by the crash. Only the tests that passed are skipped, so a test that fails on its
+        # own fails the re-run too; a one-off failure that landed after the fatal line can pass.
+        # That is the cost of retrying at all.
+        local fatal="^[(]gnome-keyring-daemon:${keyring}[)]: ([A-Za-z-]+-)?ERROR [*][*]: "
+        fatal+="|^(Bail out! )?([A-Za-z-]+:)?ERROR:[^ :]+:[0-9]+:"
+        awk -v start="$start_mark" -v end="$end_mark" -v fatal="$fatal" '
             $0 == start { inside = 1 }
             !inside { next }
             / \.\.\. FAILED$/ { failed = 1; exit }
