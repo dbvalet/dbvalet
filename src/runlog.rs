@@ -1781,6 +1781,18 @@ mod tests {
                 "psql -c \"SELECT dblink('application_name=x://u:[REDACTED]\"",
             ),
             (
+                "SELECT dblink('application_name=''x://u:a''password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('application_name=''x://u:[REDACTED]\"",
+            ),
+            (
+                "SELECT dblink('application_name=''x://u:a'' password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "psql -c \"SELECT dblink('application_name=''x://u:[REDACTED]\"",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE U&'ALTER ROLE x PASS!0057ORD ' UESCAPE '!' || quote_literal('synthetic-template'); END $$",
+                "psql -c [REDACTED]",
+            ),
+            (
                 "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,'\n'synthetic-tail', 'SELECT 1')",
                 "psql -c \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
             ),

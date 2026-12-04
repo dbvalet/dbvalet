@@ -169,7 +169,10 @@ fn uri_userinfo_password_spans(text: &str) -> Vec<Range<usize>> {
         if let Some(at) = authority.rfind('@')
             && let Some(colon) = authority[..at].find(':')
         {
-            spans.push(authority_start + colon + 1..authority_start + at);
+            spans.push(widen_past_a_secret_field(
+                text,
+                authority_start + colon + 1..authority_start + at,
+            ));
         }
         // libpq reads userinfo up to the first `@` before a `/`, so a password may hold whitespace.
         let libpq_userinfo_end = [rest.find('/'), rest.find("://")]
@@ -181,21 +184,28 @@ fn uri_userinfo_password_spans(text: &str) -> Vec<Range<usize>> {
         if let Some(at) = libpq_userinfo.find('@')
             && let Some(colon) = libpq_userinfo[..at].find(':')
         {
-            let password = authority_start + colon + 1..authority_start + at;
-            // Across whitespace the reading may swallow another field's key, such as a conninfo
-            // `password=`, and leave that field's tail; redacting to the end covers every field.
-            let crosses_into_a_secret_field = text[password.clone()]
-                .split_once(char::is_whitespace)
-                .is_some_and(|(_, after)| contains_potential_secret_cue(after));
-            spans.push(if crosses_into_a_secret_field {
-                password.start..text.len()
-            } else {
-                password
-            });
+            spans.push(widen_past_a_secret_field(
+                text,
+                authority_start + colon + 1..authority_start + at,
+            ));
         }
         cursor = authority_start;
     }
     spans
+}
+
+/// A userinfo password span that crosses whitespace or a quote into text holding a secret cue
+/// may have swallowed another field's key, such as a conninfo `password=` after a quoted value,
+/// and left that field's tail. It then runs to the end of the text, which covers every field.
+fn widen_past_a_secret_field(text: &str, password: Range<usize>) -> Range<usize> {
+    let crosses_into_a_secret_field = text[password.clone()]
+        .split_once(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+        .is_some_and(|(_, after)| contains_potential_secret_cue(after));
+    if crosses_into_a_secret_field {
+        password.start..text.len()
+    } else {
+        password
+    }
 }
 
 /// Finds the value of every `?key=` or `&key=` after the first `://` whose key is secret.
@@ -452,8 +462,8 @@ enum LiteralKind {
     Plain,
     /// `E'…'`, read with backslash escapes.
     Escape,
-    /// `U&'…'` with the default `\` escape.
-    Unicode,
+    /// `U&'…'` with this escape character: `\` unless a `UESCAPE` clause names another.
+    Unicode(char),
     /// `U&'…'` whose `UESCAPE` character never appears, so its body is its value.
     Verbatim,
 }
@@ -462,7 +472,7 @@ impl LiteralKind {
     fn of(opening: &str) -> Self {
         match opening.as_bytes()[0].to_ascii_lowercase() {
             b'e' => Self::Escape,
-            b'u' => Self::Unicode,
+            b'u' => Self::Unicode('\\'),
             _ => Self::Plain,
         }
     }
@@ -475,7 +485,10 @@ impl LiteralKind {
         match self {
             Self::Plain => vec![(as_written(), true), (decode_escape_pieces(pieces), false)],
             Self::Escape => vec![(decode_escape_pieces(pieces), true)],
-            Self::Unicode => vec![(decode_unicode_string(&pieces.concat()), true)],
+            Self::Unicode(escape) => vec![(
+                decode_unicode_string_with_escape(&pieces.concat(), escape),
+                true,
+            )],
             Self::Verbatim => vec![(as_written(), true)],
         }
     }
@@ -500,14 +513,20 @@ fn redact_literal_run(
     let (pieces, run_end) = continued_literal_pieces(sql, body_start, end, kind)?;
     // A cue counts whether it appears as written or once decoded.
     template_cues.record(&pieces.concat().replace("''", "'"));
-    if kind == LiteralKind::Unicode
+    // A `UESCAPE` character the body uses is masked whole, after its decoded cues count.
+    let mut masked_by_uescape = false;
+    if kind == LiteralKind::Unicode('\\')
         && let Some(escape) = uescape_character(sql, run_end)
     {
         match escape {
             Some(escape) if !pieces.iter().any(|piece| piece.contains(escape)) => {
                 kind = LiteralKind::Verbatim;
             }
-            _ => return Some((masked, run_end)),
+            Some(escape) => {
+                kind = LiteralKind::Unicode(escape);
+                masked_by_uescape = true;
+            }
+            None => return Some((masked, run_end)),
         }
     }
     let readings = kind.readings(&pieces);
@@ -515,6 +534,9 @@ fn redact_literal_run(
         if let Some(value) = value {
             template_cues.record(value);
         }
+    }
+    if masked_by_uescape {
+        return Some((masked, run_end));
     }
     if pieces.len() == 1 {
         return Some((
@@ -544,7 +566,7 @@ fn redact_single_quoted_content(slice: &str, kind: LiteralKind, depth: usize) ->
     let original = without_closing_quote(&slice[opening_len..]);
     let decodes_escapes = match kind {
         LiteralKind::Plain => original.contains('\\'),
-        LiteralKind::Escape | LiteralKind::Unicode => true,
+        LiteralKind::Escape | LiteralKind::Unicode(_) => true,
         LiteralKind::Verbatim => false,
     };
     let logged = without_closing_quote(&written[opening_len..]);
@@ -707,33 +729,34 @@ fn decode_escape_bytes(body: &str, out: &mut Vec<u8>) -> Option<()> {
 /// Decodes a `U&'…'` body with the default `\` escape (`\XXXX`, `\+XXXXXX`, `\\`) the way
 /// PostgreSQL does, or returns `None` where the server rejects it.
 fn decode_unicode_string(body: &str) -> Option<String> {
+    decode_unicode_string_with_escape(body, '\\')
+}
+
+/// Decodes a `U&'…'` body whose escape character is `escape`, as a `UESCAPE` clause names it.
+fn decode_unicode_string_with_escape(body: &str, escape: char) -> Option<String> {
+    let mut escape_buf = [0; 4];
+    let escape = escape.encode_utf8(&mut escape_buf).as_bytes();
     let src = body.as_bytes();
     let mut out = Vec::with_capacity(src.len());
     let mut high_surrogate = None;
     let mut pos = 0;
     while pos < src.len() {
-        let starts_unicode_escape = src[pos] == b'\\' && src.get(pos + 1) != Some(&b'\\');
-        if high_surrogate.is_some() && !starts_unicode_escape {
+        let at_escape = src[pos..].starts_with(escape);
+        let doubled_escape = at_escape && src[pos + escape.len()..].starts_with(escape);
+        if high_surrogate.is_some() && !(at_escape && !doubled_escape) {
             return None;
         }
         match src[pos] {
-            b'\'' => {
-                out.push(b'\'');
-                pos += if src.get(pos + 1) == Some(&b'\'') {
-                    2
-                } else {
-                    1
-                };
+            _ if doubled_escape => {
+                out.extend_from_slice(escape);
+                pos += 2 * escape.len();
             }
-            b'\\' if src.get(pos + 1) == Some(&b'\\') => {
-                out.push(b'\\');
-                pos += 2;
-            }
-            b'\\' => {
-                let (digits_start, digits) = if src.get(pos + 1) == Some(&b'+') {
-                    (pos + 2, 6)
+            _ if at_escape => {
+                let after_escape = pos + escape.len();
+                let (digits_start, digits) = if src.get(after_escape) == Some(&b'+') {
+                    (after_escape + 1, 6)
                 } else {
-                    (pos + 1, 4)
+                    (after_escape, 4)
                 };
                 let (code, len) = leading_number(&src[digits_start..], digits, 16);
                 if len != digits {
@@ -741,6 +764,14 @@ fn decode_unicode_string(body: &str) -> Option<String> {
                 }
                 push_unicode_escape(&mut out, &mut high_surrogate, code)?;
                 pos = digits_start + len;
+            }
+            b'\'' => {
+                out.push(b'\'');
+                pos += if src.get(pos + 1) == Some(&b'\'') {
+                    2
+                } else {
+                    1
+                };
             }
             byte => {
                 out.push(byte);
@@ -2124,6 +2155,50 @@ mod tests {
             ),
             "SELECT dblink('application_name=x://u:[REDACTED]', 'SELECT 1')"
         );
+    }
+
+    #[test]
+    fn a_userinfo_reading_that_crosses_a_closing_quote_into_a_password_field_redacts_to_the_end() {
+        let cases = [
+            (
+                "application_name='x://u:a'password=synthetic-head@synthetic-tail",
+                "application_name='x://u:[REDACTED]",
+            ),
+            (
+                "application_name='x://u:a' password=synthetic-head@synthetic-tail",
+                "application_name='x://u:[REDACTED]",
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(redact_uri_passwords(text), expected, "input: {text}");
+        }
+        let sql_cases = [
+            (
+                "SELECT dblink('application_name=''x://u:a''password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('application_name=''x://u:[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('application_name=''x://u:a'' password=synthetic-head@synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('application_name=''x://u:[REDACTED]', 'SELECT 1')",
+            ),
+        ];
+        for (sql, expected) in sql_cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_role_password_template_spelled_with_a_uescape_character_is_redacted() {
+        let cases = [
+            "DO $$ BEGIN EXECUTE U&'ALTER ROLE x PASS!0057ORD ' UESCAPE '!' \
+             || quote_literal('synthetic-template'); END $$",
+            "DO $$ BEGIN EXECUTE U&'!0041LTER ROLE x PASSWORD ' UESCAPE '!' \
+             || quote_literal('synthetic-template'); END $$",
+        ];
+        for sql in cases {
+            let redacted = redact_sql(sql);
+            assert!(!redacted.contains("synthetic-template"), "{redacted}");
+        }
     }
 
     #[test]
