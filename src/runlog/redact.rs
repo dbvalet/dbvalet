@@ -10,9 +10,6 @@ const MAX_REDACT_DEPTH: usize = 4;
 
 const REDACTED_LITERAL: &str = "'[REDACTED]'";
 
-/// The length of `U&'`, the only three-byte literal opening.
-const UNICODE_OPENING_LEN: usize = 3;
-
 /// Keeps text through the first case-insensitive `password` or `connection` in `arg` and
 /// replaces the remainder with `[REDACTED]`. Returns whether the keyword stood at the end
 /// of `arg` (such as `--password`), meaning the next argv element should also be redacted.
@@ -20,59 +17,76 @@ const UNICODE_OPENING_LEN: usize = 3;
 /// replaced whole.
 pub(super) fn redact_after_secret_keyword(arg: &str) -> (String, bool) {
     let (redacted, redact_next) = redact_after_visible_keyword(arg);
-    if decoding_could_reveal_a_secret(&redacted) {
+    if decoding_could_reveal_a_secret(arg, &redacted) {
         return (REDACTED_SECRET.to_owned(), redact_next);
     }
     (redacted, redact_next)
 }
 
-/// Whether joining `text`'s newline-continued literals, or decoding its backslash escapes as an
-/// `E'…'` or a `U&'…'` body, uncovers a password left after redaction. Command arguments aren't
-/// parsed as SQL, so the whole text is read each way. Text naming a `UESCAPE` character fails
-/// closed, as does text that holds an `E'` or `U&'` opening and fails to decode.
-fn decoding_could_reveal_a_secret(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("uescape") {
+/// Whether a way PostgreSQL could read `arg` (its newline-continued literals joined, or its
+/// backslash escapes decoded as an `E'…'` or a `U&'…'` body) finds a password that `redacted`
+/// doesn't hide: each reading of `redacted` must be the redaction of the same reading of `arg`.
+/// Command arguments aren't parsed as SQL, so the whole text is read each way, and an escape in
+/// one literal can spoil the reading of another. So an argument holding an opening that fails
+/// to decode the way that opening reads it, or a `U&'` literal with a `UESCAPE` clause, fails
+/// closed.
+fn decoding_could_reveal_a_secret(arg: &str, redacted: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let has_unicode_opening = lower.contains("u&'");
+    if has_unicode_opening && lower.contains("uescape") {
         return true;
     }
-    let joined = join_continued_literals(text);
-    let mut readings = Vec::new();
-    if joined != text {
-        readings.push(Some(joined.clone()));
+    let pieces = continued_literal_pieces_of_text(arg);
+    if pieces.len() == 1 && !arg.contains('\\') {
+        return false;
     }
-    if joined.contains('\\') {
-        let escaped = decode_escape_string(&joined);
-        if escaped.is_none() && (lower.contains("e'") || lower.contains("u&'")) {
-            return true;
-        }
-        readings.push(escaped);
-        readings.push(decode_unicode_string(&joined));
-    }
-    readings
-        .iter()
-        .flatten()
-        .any(|value| redact_after_visible_keyword(&redact_uri_passwords(value)).0 != *value)
+    let read = |pieces: &[&str]| {
+        let joined = pieces.concat();
+        [
+            decode_escape_pieces(pieces),
+            decode_unicode_string(&joined),
+            Some(joined),
+        ]
+    };
+    let must_decode = [
+        lower.contains("e'") || has_unicode_opening,
+        has_unicode_opening,
+        true,
+    ];
+    let logged_readings = read(&continued_literal_pieces_of_text(redacted));
+    read(&pieces)
+        .into_iter()
+        .zip(logged_readings)
+        .zip(must_decode)
+        .any(|((value, logged), must_decode)| match (value, logged) {
+            (Some(value), Some(logged)) => {
+                redact_after_visible_keyword(&redact_uri_passwords(&value)).0 != logged
+            }
+            (Some(_), None) => true,
+            (None, _) => must_decode,
+        })
 }
 
-/// Removes every closing quote, line-break gap and opening quote that PostgreSQL would join.
-fn join_continued_literals(text: &str) -> String {
+/// Splits text at every closing quote, line-break gap and opening quote that PostgreSQL would
+/// join, keeping each piece's escapes apart from its neighbour's.
+fn continued_literal_pieces_of_text(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
+    let mut pieces = Vec::new();
+    let mut piece_start = 0;
     let mut pos = 0;
     while let Some(offset) = text[pos..].find('\'') {
         let quote = pos + offset;
         let (next, saw_newline) = skip_whitespace_and_comments(bytes, quote + 1);
         if saw_newline && bytes.get(next) == Some(&b'\'') {
-            out.push_str(&text[copied..quote]);
-            copied = next + 1;
+            pieces.push(&text[piece_start..quote]);
+            piece_start = next + 1;
             pos = next + 1;
         } else {
             pos = quote + 1;
         }
     }
-    out.push_str(&text[copied..]);
-    out
+    pieces.push(&text[piece_start..]);
+    pieces
 }
 
 fn redact_after_visible_keyword(arg: &str) -> (String, bool) {
@@ -305,48 +319,24 @@ fn redact_sql_inner(sql: &str, depth: usize) -> String {
                 };
                 expect_secret_literal = false;
             } else {
-                let slice = &sql[pos..end];
                 if depth < MAX_REDACT_DEPTH {
-                    let opening = &sql[pos..body_start];
-                    let Some((run_body, run_end)) =
-                        continued_literal_run(sql, body_start, end, is_escape_string)
+                    let Some((logged, run_end)) =
+                        redact_literal_run(sql, pos, body_start, end, depth, &mut template_cues)
                     else {
                         // A continuation whose end depends on the server setting fails closed.
                         out.push_str(REDACTED_LITERAL);
                         break;
                     };
-                    let readings = literal_readings(opening, &run_body);
-                    // A cue counts whether it appears as written or once decoded.
-                    template_cues.record(&run_body.replace("''", "'"));
-                    for reading in readings.iter().flatten() {
-                        template_cues.record(reading);
-                    }
                     if template_cues.is_complete() {
                         redact_statement_literals = true;
                     }
-                    let uescape_hides_a_value = opening.len() == UNICODE_OPENING_LEN
-                        && uescape_character(sql, run_end)
-                            .is_some_and(|escape| escape.is_none_or(|c| run_body.contains(c)));
-                    let run_holds_secret = run_end != end
-                        && readings.as_ref().is_none_or(|readings| {
-                            readings
-                                .iter()
-                                .any(|value| value_holds_secret(value, depth + 1))
-                        });
-                    if uescape_hides_a_value || run_holds_secret {
-                        out.push_str(opening);
-                        out.push_str(REDACTED_SECRET);
-                        out.push('\'');
-                        pos = run_end;
-                        continue;
-                    }
-                    let redacted = redact_single_quoted_content(slice, depth + 1);
-                    out.push_str(&redacted);
+                    out.push_str(&logged);
+                    pos = run_end;
                 } else {
                     // Fail closed past the recursion limit so deeply nested SQL cannot hide secrets.
                     out.push_str(REDACTED_LITERAL);
+                    pos = end;
                 }
-                pos = end;
             }
             continue;
         }
@@ -437,32 +427,141 @@ fn unquoted_ident_is_secret_key(quoted: &str) -> bool {
     word_is_secret_key(&inner.replace("\"\"", "\""))
 }
 
+/// How PostgreSQL turns a quoted literal's body into its value.
+#[derive(Clone, Copy, PartialEq)]
+enum LiteralKind {
+    /// `'…'` or `N'…'`, which `standard_conforming_strings = off` reads with backslash escapes.
+    Plain,
+    /// `E'…'`, read with backslash escapes.
+    Escape,
+    /// `U&'…'` with the default `\` escape.
+    Unicode,
+    /// `U&'…'` whose `UESCAPE` character never appears, so its body is its value.
+    Verbatim,
+}
+
+impl LiteralKind {
+    fn of(opening: &str) -> Self {
+        match opening.as_bytes()[0].to_ascii_lowercase() {
+            b'e' => Self::Escape,
+            b'u' => Self::Unicode,
+            _ => Self::Plain,
+        }
+    }
+
+    /// Every value PostgreSQL could read from a literal's pieces, `None` where the server
+    /// rejects it, each paired with whether that rejection must fail closed. It need not when
+    /// another reading stands, as the plain reading does beside `standard_conforming_strings`.
+    fn readings(self, pieces: &[&str]) -> Vec<(Option<String>, bool)> {
+        let as_written = || Some(pieces.concat().replace("''", "'"));
+        match self {
+            Self::Plain => vec![(as_written(), true), (decode_escape_pieces(pieces), false)],
+            Self::Escape => vec![(decode_escape_pieces(pieces), true)],
+            Self::Unicode => vec![(decode_unicode_string(&pieces.concat()), true)],
+            Self::Verbatim => vec![(as_written(), true)],
+        }
+    }
+}
+
+/// Logs a literal and its newline continuations, which PostgreSQL reads as one value, and
+/// records their template cues. A run of several pieces is masked whole when a reading of its
+/// value holds a secret or would be rejected, and otherwise logs as written; a lone literal is
+/// redacted by [`redact_single_quoted_content`]. Returns the logged text and where the run
+/// ends, or `None` when a continuation's end depends on `standard_conforming_strings`.
+fn redact_literal_run(
+    sql: &str,
+    pos: usize,
+    body_start: usize,
+    end: usize,
+    depth: usize,
+    template_cues: &mut TemplateCues,
+) -> Option<(String, usize)> {
+    let opening = &sql[pos..body_start];
+    let masked = format!("{opening}{REDACTED_SECRET}'");
+    let mut kind = LiteralKind::of(opening);
+    let (pieces, run_end) = continued_literal_pieces(sql, body_start, end, kind)?;
+    // A cue counts whether it appears as written or once decoded.
+    template_cues.record(&pieces.concat().replace("''", "'"));
+    if kind == LiteralKind::Unicode
+        && let Some(escape) = uescape_character(sql, run_end)
+    {
+        match escape {
+            Some('\\') => {}
+            Some(escape) if !pieces.iter().any(|piece| piece.contains(escape)) => {
+                kind = LiteralKind::Verbatim;
+            }
+            _ => return Some((masked, run_end)),
+        }
+    }
+    let readings = kind.readings(&pieces);
+    for (value, _) in &readings {
+        if let Some(value) = value {
+            template_cues.record(value);
+        }
+    }
+    if pieces.len() == 1 {
+        return Some((
+            redact_single_quoted_content(&sql[pos..end], kind, depth + 1),
+            end,
+        ));
+    }
+    let holds_secret = readings.iter().any(|(value, must_decode)| {
+        value
+            .as_ref()
+            .map_or(*must_decode, |value| value_holds_secret(value, depth + 1))
+    });
+    let logged = if holds_secret {
+        masked
+    } else {
+        sql[pos..run_end].to_owned()
+    };
+    Some((logged, run_end))
+}
+
 /// Redacts embedded credentials (conninfo `password=...`, URI userinfo/query passwords, or
 /// nested SQL `PASSWORD` clauses) inside a single-quoted string literal. A literal whose
-/// decoded value still holds one after redacting the text as written is masked whole.
-fn redact_single_quoted_content(slice: &str, depth: usize) -> String {
+/// escapes make the redacted text decode to anything but the redacted value is masked whole.
+fn redact_single_quoted_content(slice: &str, kind: LiteralKind, depth: usize) -> String {
     let written = redact_literal_as_written(slice, depth);
-    let (opening_len, is_escape_string) =
-        quoted_string_prefix(written.as_bytes(), 0).unwrap_or((1, false));
-    let opening = &written[..opening_len];
-    let Some(body) = written[opening_len..].strip_suffix('\'') else {
-        return written;
+    let opening_len = quoted_string_prefix(slice.as_bytes(), 0).map_or(1, |(len, _)| len);
+    let original = without_closing_quote(&slice[opening_len..]);
+    let decodes_escapes = match kind {
+        LiteralKind::Plain => original.contains('\\'),
+        LiteralKind::Escape | LiteralKind::Unicode => true,
+        LiteralKind::Verbatim => false,
     };
-    let decodes_escapes =
-        is_escape_string || opening_len == UNICODE_OPENING_LEN || body.contains('\\');
-    if !decodes_escapes {
-        return written;
-    }
-    let holds_secret = literal_readings(opening, body).is_none_or(|readings| {
-        readings
-            .iter()
-            .any(|value| value_holds_secret(value, depth))
-    });
-    if holds_secret {
-        format!("{opening}{REDACTED_SECRET}'")
-    } else {
+    let logged = without_closing_quote(&written[opening_len..]);
+    if !decodes_escapes || logged_body_decodes_redacted(kind, original, logged, depth) {
         written
+    } else {
+        format!("{}{REDACTED_SECRET}'", &slice[..opening_len])
     }
+}
+
+/// An unterminated literal has no closing quote and runs to the end of the text.
+fn without_closing_quote(quoted_rest: &str) -> &str {
+    quoted_rest.strip_suffix('\'').unwrap_or(quoted_rest)
+}
+
+/// Whether every reading of the logged body is exactly the redacted value of the same reading
+/// of the original body, so no decoded fragment of a secret survives redacting the text as
+/// written.
+fn logged_body_decodes_redacted(
+    kind: LiteralKind,
+    original: &str,
+    logged: &str,
+    depth: usize,
+) -> bool {
+    kind.readings(&[original])
+        .into_iter()
+        .zip(kind.readings(&[logged]))
+        .all(
+            |((value, must_decode), (logged_value, _))| match (value, logged_value) {
+                (Some(value), Some(logged_value)) => redact_value(&value, depth) == logged_value,
+                (Some(_), None) => false,
+                (None, _) => !must_decode,
+            },
+        )
 }
 
 fn redact_literal_as_written(slice: &str, depth: usize) -> String {
@@ -501,36 +600,33 @@ fn redact_literal_as_written(slice: &str, depth: usize) -> String {
 
 /// Whether a literal's logical value holds anything the plain-literal check would redact.
 fn value_holds_secret(value: &str, depth: usize) -> bool {
-    let lower = value.to_ascii_lowercase();
-    let has_keyword = lower.contains("password") || lower.contains("connection");
-    (has_keyword && redact_sql_inner(value, depth) != value)
-        || redact_embedded_credentials(value) != value
+    redact_value(value, depth) != value
 }
 
-/// Every value PostgreSQL could give a literal with this opening (`'`, `N'`, `E'` or `U&'`) and
-/// raw body, or `None` when the server would reject it. A plain literal also gets the reading
-/// `standard_conforming_strings = off` gives it; that setting rejects what fails to decode.
-fn literal_readings(opening: &str, body: &str) -> Option<Vec<String>> {
-    match opening.as_bytes()[0].to_ascii_lowercase() {
-        b'e' => decode_escape_string(body).map(|value| vec![value]),
-        b'u' => decode_unicode_string(body).map(|value| vec![value]),
-        _ => {
-            let mut readings = vec![body.replace("''", "'")];
-            if body.contains('\\')
-                && let Some(escaped) = decode_escape_string(body)
-            {
-                readings.push(escaped);
-            }
-            Some(readings)
-        }
+/// Redacts a literal's logical value the way a plain literal's value is redacted.
+fn redact_value(value: &str, depth: usize) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("connection") {
+        redact_embedded_credentials(&redact_sql_inner(value, depth))
+    } else {
+        redact_embedded_credentials(value)
     }
 }
 
-/// Decodes an `E'…'` body the way PostgreSQL does. `None` where the server rejects it: a NUL,
-/// a malformed `\u` or `\U`, an unpaired surrogate, or bytes that aren't UTF-8.
-fn decode_escape_string(body: &str) -> Option<String> {
+/// Decodes the bodies of an `E'…'` literal and its continuations the way PostgreSQL does:
+/// each piece's escapes on their own, then the joined bytes as UTF-8. `None` where the server
+/// rejects it: a NUL, a malformed `\u` or `\U`, an unpaired surrogate, or bytes that aren't
+/// UTF-8.
+fn decode_escape_pieces(pieces: &[&str]) -> Option<String> {
+    let mut out = Vec::new();
+    for piece in pieces {
+        decode_escape_bytes(piece, &mut out)?;
+    }
+    utf8_without_nul(out)
+}
+
+fn decode_escape_bytes(body: &str, out: &mut Vec<u8>) -> Option<()> {
     let src = body.as_bytes();
-    let mut out = Vec::with_capacity(src.len());
     let mut high_surrogate = None;
     let mut pos = 0;
     while pos < src.len() {
@@ -576,7 +672,7 @@ fn decode_escape_string(body: &str) -> Option<String> {
                         if len != digits {
                             return None;
                         }
-                        push_unicode_escape(&mut out, &mut high_surrogate, code)?;
+                        push_unicode_escape(out, &mut high_surrogate, code)?;
                         pos += len;
                     }
                     other => out.push(other),
@@ -588,7 +684,7 @@ fn decode_escape_string(body: &str) -> Option<String> {
             }
         }
     }
-    finish_decoding(out, high_surrogate)
+    high_surrogate.is_none().then_some(())
 }
 
 /// Decodes a `U&'…'` body with the default `\` escape (`\XXXX`, `\+XXXXXX`, `\\`) the way
@@ -635,7 +731,10 @@ fn decode_unicode_string(body: &str) -> Option<String> {
             }
         }
     }
-    finish_decoding(out, high_surrogate)
+    if high_surrogate.is_some() {
+        return None;
+    }
+    utf8_without_nul(out)
 }
 
 /// Reads up to `max_digits` leading digits in `radix`, returning their value and count.
@@ -671,10 +770,7 @@ fn push_unicode_escape(
     Some(())
 }
 
-fn finish_decoding(out: Vec<u8>, high_surrogate: Option<u32>) -> Option<String> {
-    if high_surrogate.is_some() {
-        return None;
-    }
+fn utf8_without_nul(out: Vec<u8>) -> Option<String> {
     String::from_utf8(out)
         .ok()
         .filter(|value| !value.contains('\0'))
@@ -821,26 +917,24 @@ fn skip_continued_quoted_literals(sql: &str, mut pos: usize) -> usize {
     pos
 }
 
-/// Joins the raw body of the literal ending at `end` with the bodies of the literals continuing
-/// it, which PostgreSQL reads in the first literal's escape mode. Returns the joined body and
-/// where the run ends, or `None` when a continuation's end depends on the server setting.
-fn continued_literal_run(
+/// The raw bodies of the literal ending at `end` and of the literals continuing it, which
+/// PostgreSQL reads in the first literal's escape mode, and where the run ends. `None` when a
+/// continuation's end depends on the server setting.
+fn continued_literal_pieces(
     sql: &str,
     body_start: usize,
     end: usize,
-    is_escape_string: bool,
-) -> Option<(String, usize)> {
-    let first = &sql[body_start..end];
-    let mut body = first.strip_suffix('\'').unwrap_or(first).to_owned();
+    kind: LiteralKind,
+) -> Option<(Vec<&str>, usize)> {
+    let mut pieces = vec![without_closing_quote(&sql[body_start..end])];
     let mut run_end = end;
     while let Some((piece_body_start, piece_is_escape)) = next_continued_literal(sql, run_end) {
-        let piece_end =
-            quoted_literal_end(sql, piece_body_start, is_escape_string || piece_is_escape)?;
-        let piece = &sql[piece_body_start..piece_end];
-        body.push_str(piece.strip_suffix('\'').unwrap_or(piece));
+        let backslash_escapes = kind == LiteralKind::Escape || piece_is_escape;
+        let piece_end = quoted_literal_end(sql, piece_body_start, backslash_escapes)?;
+        pieces.push(without_closing_quote(&sql[piece_body_start..piece_end]));
         run_end = piece_end;
     }
-    Some((body, run_end))
+    Some((pieces, run_end))
 }
 
 /// Finds the literal continuing one that ends at `pos`: PostgreSQL joins two literals when the
@@ -866,8 +960,8 @@ fn quoted_literal_end(sql: &str, body_start: usize, is_escape_string: bool) -> O
     (end_std == end_esc).then_some(end_std)
 }
 
-/// The escape character named by a `UESCAPE 'c'` clause at `pos`: `None` without the clause,
-/// and `Some(None)` when its character can't be read.
+/// The escape character named by a `UESCAPE` clause at `pos`: `None` without the clause, and
+/// `Some(None)` when its argument isn't a one-character literal.
 fn uescape_character(sql: &str, pos: usize) -> Option<Option<char>> {
     let bytes = sql.as_bytes();
     let (keyword_start, _) = skip_whitespace_and_comments(bytes, pos);
@@ -881,12 +975,26 @@ fn uescape_character(sql: &str, pos: usize) -> Option<Option<char>> {
     {
         return None;
     }
-    let (quote_start, _) = skip_whitespace_and_comments(bytes, keyword_end);
-    let mut chars = sql[quote_start..].chars();
-    Some(match (chars.next(), chars.next(), chars.next()) {
-        (Some('\''), Some(escape), Some('\'')) => Some(escape),
-        _ => None,
-    })
+    let (argument_start, _) = skip_whitespace_and_comments(bytes, keyword_end);
+    Some(one_character_literal(sql, argument_start))
+}
+
+/// The value of the literal at `pos` when it's exactly one character.
+fn one_character_literal(sql: &str, pos: usize) -> Option<char> {
+    let (prefix_len, is_escape_string) = quoted_string_prefix(sql.as_bytes(), pos)?;
+    let body_start = pos + prefix_len;
+    let end = quoted_literal_end(sql, body_start, is_escape_string)?;
+    let body = sql[body_start..end].strip_suffix('\'')?;
+    let (Some(value), _) = LiteralKind::of(&sql[pos..body_start])
+        .readings(&[body])
+        .into_iter()
+        .next()?
+    else {
+        return None;
+    };
+    let mut chars = value.chars();
+    let escape = chars.next()?;
+    chars.next().is_none().then_some(escape)
 }
 
 /// Skips whitespace and comments from `pos`, returning where they end and whether they hold a
@@ -1634,20 +1742,36 @@ mod tests {
     #[test]
     fn a_password_key_or_uri_spelled_with_e_literal_escapes_masks_the_literal() {
         let cases = [
-            "SELECT dblink(E'postgresql://u@h/db?pass\\x77ord=synthetic-pw', 'SELECT 1')",
-            "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'SELECT 1')",
-            "SELECT dblink(E'postgresql\\x3a//u:synthetic-pw@h', 'SELECT 1')",
-            "SELECT dblink(E'host=h pass\\167ord=synthetic-pw', 'SELECT 1')",
-            "SELECT dblink(e'host=h pass\\u0077ord=synthetic-pw', 'SELECT 1')",
-            "SELECT dblink(E'host=h pass\\U00000077ord=synthetic-pw', 'SELECT 1')",
-            "SELECT dblink(E'host=h p\\assword=synthetic-pw', 'SELECT 1')",
+            (
+                "SELECT dblink(E'postgresql://u@h/db?pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\x77ord=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'postgresql\\x3a//u:synthetic-pw@h', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\167ord=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(e'host=h pass\\u0077ord=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(e'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h pass\\U00000077ord=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h p\\assword=synthetic-pw', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
         ];
-        for sql in cases {
-            let expected = if sql.contains("e'") {
-                "SELECT dblink(e'[REDACTED]', 'SELECT 1')"
-            } else {
-                "SELECT dblink(E'[REDACTED]', 'SELECT 1')"
-            };
+        for (sql, expected) in cases {
             assert_eq!(redact_sql(sql), expected, "input: {sql}");
         }
     }
@@ -1738,7 +1862,7 @@ mod tests {
         ];
         for (body, expected) in cases {
             assert_eq!(
-                decode_escape_string(body).as_deref(),
+                decode_escape_pieces(&[body]).as_deref(),
                 expected,
                 "body: {body}"
             );
@@ -1766,6 +1890,39 @@ mod tests {
                 expected,
                 "body: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn a_password_whose_escaped_space_only_decoding_reveals_masks_the_literal() {
+        let cases = [
+            (
+                "SELECT dblink(E'host=h password=ab\\\\ synthetic-tail', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink('host=h password=ab\\\\ synthetic-tail', 'SELECT 1')",
+                "SELECT dblink('[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h password=synthetic-head\\x5c synthetic-tail', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(E'host=h password=\\x27synthetic-head synthetic-tail\\x27', 'SELECT 1')",
+                "SELECT dblink(E'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT dblink(U&'host=h password=synthetic-head\\005c synthetic-tail', 'SELECT 1')",
+                "SELECT dblink(U&'[REDACTED]', 'SELECT 1')",
+            ),
+            (
+                "SELECT E'host=h password=synthetic-head\\xff'",
+                "SELECT E'[REDACTED]'",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(redact_sql(sql), expected, "input: {sql}");
         }
     }
 
@@ -1868,6 +2025,55 @@ mod tests {
         assert_eq!(
             redact_uri_passwords("see postgresql://h:5432 then mail a@b.example"),
             "see postgresql://h:[REDACTED]@b.example"
+        );
+    }
+
+    #[test]
+    fn an_escape_is_decoded_within_its_own_continued_piece() {
+        assert_eq!(
+            redact_sql("SELECT dblink(E'postgresql:/\\57'\n'0user:synthetic-pw@h/db', 'SELECT 1')"),
+            "SELECT dblink(E'[REDACTED]', 'SELECT 1')"
+        );
+    }
+
+    #[test]
+    fn continued_e_literals_spelling_one_character_log_as_written() {
+        let sql = "SELECT E'\\xc3'\n'\\xa9', 'x'";
+        assert_eq!(redact_sql(sql), sql);
+    }
+
+    #[test]
+    fn a_surrogate_pair_split_across_continued_e_literals_is_masked() {
+        assert_eq!(
+            redact_sql("SELECT E'\\uD83D'\n'\\uDE00 synthetic-split'"),
+            "SELECT E'[REDACTED]'"
+        );
+    }
+
+    #[test]
+    fn a_unicode_literal_whose_uescape_character_is_absent_logs_as_written() {
+        let cases = [
+            "SELECT U&'C:\\notes' UESCAPE '!'",
+            "SELECT U&'plain' UESCAPE E'\\x21'",
+        ];
+        for sql in cases {
+            assert_eq!(redact_sql(sql), sql, "input: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_uescape_character_given_as_an_e_literal_still_masks_an_escaped_password() {
+        assert_eq!(
+            redact_sql("SELECT dblink(U&'host=h pass!0077ord=synthetic-pw' UESCAPE E'\\x21', 'x')"),
+            "SELECT dblink(U&'[REDACTED]' UESCAPE E'\\x21', 'x')"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_e_literal_spelling_a_password_key_is_masked() {
+        assert_eq!(
+            redact_sql("SELECT E'host=h pass\\x77ord=synthetic-tail"),
+            "SELECT E'[REDACTED]'"
         );
     }
 }

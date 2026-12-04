@@ -1749,9 +1749,27 @@ mod tests {
                 "psql -c [REDACTED]",
             ),
             (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', E'\\n')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(U&'host=h pass\\0077ord=synthetic-pw', E'SELECT\\x201')",
+                "psql -c [REDACTED]",
+            ),
+            ("SELECT U&'\\x41 synthetic-invalid'", "psql -c [REDACTED]"),
+            (
                 "SELECT dblink(U&'host=h pass!0077ord=synthetic-pw' UESCAPE '!', 'SELECT 1')",
                 "psql -c [REDACTED]",
             ),
+            (
+                "SELECT dblink(E'postgresql:/\\57'\n'0user:synthetic-pw@h/db', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            (
+                "SELECT dblink(E'postgresql\\x3a//u:synthetic-password-tail@h/db', 'SELECT 1')",
+                "psql -c [REDACTED]",
+            ),
+            ("SELECT 'uescape'", "psql -c \"SELECT 'uescape'\""),
             (
                 "SELECT dblink('postgresql://u@h/db?pass%77ord=abc,'\n'synthetic-tail', 'SELECT 1')",
                 "psql -c \"SELECT dblink('postgresql://u@h/db?pass%77ord=[REDACTED]\"",
