@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use crate::setup::{
-    ESCAPE, REPLACE_QUESTION, UP_SPACE_ENTER, admin_with_two_schemas, answer_setup,
+    ENTER, ESCAPE, REPLACE_QUESTION, UP_SPACE_ENTER, admin_with_two_schemas, answer_setup,
     answer_setup_with, url,
 };
 use crate::support::{
@@ -272,7 +272,11 @@ fn setup_during_a_live_run_keeps_the_stored_login_over_one_for_another_database_
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn a_ledger_entry_doesnt_block_storing_a_first_admin_login_for_its_alias() {
     // A new alias each time, so a rerun in the same keychain is still a first store.
-    let alias = format!("e2e-replace-first-store-{}", std::process::id());
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let alias = format!("e2e-replace-first-store-{}-{started}", std::process::id());
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&alias);
     write_orphan(&ledger_entry(&dir, &alias, FAKE_LOGIN));
 
@@ -318,7 +322,8 @@ fn an_entry_written_while_setup_asks_for_schemas_still_blocks_storing_the_new_lo
                 "Admin connection string",
                 other_database_url(name).as_bytes(),
             ),
-            (schemas, UP_SPACE_ENTER),
+            // `postgres` may hold only `public`, which starts selected; Space would clear it.
+            (schemas, ENTER),
         ],
         |text| {
             if text == schemas {

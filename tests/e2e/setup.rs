@@ -19,7 +19,7 @@ use crate::support::{DBVALET, doctor, login, run_in, superuser_sql, text};
 
 /// How long a wizard run may take from spawn to exit.
 const SETUP_RUN_LIMIT: Duration = Duration::from_secs(60);
-const ENTER: &[u8] = b"\r";
+pub(crate) const ENTER: &[u8] = b"\r";
 pub(crate) const ESCAPE: &[u8] = b"\x1b";
 pub(crate) const UP_SPACE_ENTER: &[u8] = b"\x1b[A \r";
 pub(crate) const REPLACE_QUESTION: &str = "Type `replace` to replace it";
