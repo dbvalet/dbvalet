@@ -11,6 +11,7 @@ An open-source Rust CLI (Apache-2.0) that runs an AI coding agent or any command
 - Test: `cargo test --locked`
 - Licences and advisories: `cargo deny check` (CI runs it; install with `cargo install --locked cargo-deny`)
 - End-to-end tests run against real PostgreSQL 15 through 19 in Docker (plus PostgreSQL 14 for refusal checks). Never mock the database in a test that claims to prove a login was created, refused or dropped.
+- No local Docker on the owner's Mac. If your machine has no local Docker engine, don't install one: run each container-based test or script that calls `docker` (such as `tests/run-tls-e2e.sh`) through the remote Docker runner your personal agent instructions define, and run the whole command there so the tests reach their containers. That runner is the owner's local helper, not part of this repo; it copies only tracked files, so `git add -N` new ones first. If it can't reach its host, the Docker work is blocked.
 - Prove a change before handing it back: run all of the above and say which you ran.
 
 ## Promises the code must never break
