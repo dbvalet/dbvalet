@@ -1122,6 +1122,9 @@ fn quote_ident(ident: &str) -> String {
 /// An identifier in SQL printed for a person to run: the exact name, and safe on a terminal.
 /// A name holding a control or other non-printing character is written in PostgreSQL's
 /// Unicode-escape form, `U&"…"`, with those characters as `\XXXX`.
+// shortcut: an escape above 007F (a bidi or line-separator character) needs a server encoding
+// it converts to, so on a SQL_ASCII database that advice fails; spell such bytes another way if
+// an operator hits it.
 fn sql_ident(ident: &str) -> String {
     if !ident.chars().any(crate::runlog::needs_terminal_escape) {
         return quote_ident(ident);

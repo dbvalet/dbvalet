@@ -41,7 +41,7 @@ pub enum RunError {
     RunLog(#[from] RunLogError),
     #[error("couldn't install signal handlers")]
     Signals(#[source] io::Error),
-    #[error("couldn't start `{program}`")]
+    #[error("couldn't start `{}`", runlog::name_label(.program))]
     Spawn {
         program: String,
         #[source]
@@ -269,5 +269,17 @@ mod tests {
     fn a_database_name_is_percent_encoded_for_the_url() {
         assert_eq!(url_encoded("app_db-1.x~"), "app_db-1.x~");
         assert_eq!(url_encoded("a%b:c&d"), "a%25b%3Ac%26d");
+    }
+
+    #[test]
+    fn a_program_that_cant_start_is_named_escaped() {
+        let err = RunError::Spawn {
+            program: "./odd\x1b[2J\n\tprog".to_owned(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        };
+        assert_eq!(
+            err.to_string(),
+            r"couldn't start `./odd\u{1b}[2J\u{a}\u{9}prog`"
+        );
     }
 }

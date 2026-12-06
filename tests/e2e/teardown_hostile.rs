@@ -715,6 +715,60 @@ SQL"
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_prepared_transaction_in_a_database_named_with_terminal_controls_names_it_escaped() {
+    assert_prepared_transactions_enabled();
+    // PostgreSQL 19 refuses a newline in a database name, so this one holds ESC and a tab.
+    let database = "e2e_td_odd\x1b[2J\tdb";
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        database,
+    ) == 0
+    {
+        superuser_sql(&format!("CREATE DATABASE \"{database}\";"));
+    }
+    let other_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_odd%1B%5B2J%09db";
+    let dir = project_with_writer("e2e-td-odd-db", "CREATEROLE");
+
+    let out = run_as(
+        &dir,
+        "reader",
+        &format!(
+            "echo login=$PGUSER; \
+             psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
+BEGIN;
+CREATE TABLE e2e_td_odd_t ();
+ALTER TABLE e2e_td_odd_t OWNER TO \"$PGUSER\";
+SET LOCAL ROLE \"$PGUSER\";
+PREPARE TRANSACTION 'e2e-td-odd';
+SQL"
+        ),
+    );
+    let stderr = text(&out.stderr);
+    let login_name = printed(&text(&out.stdout), "login").to_owned();
+    runtime().block_on(async {
+        let (client, connection) = tokio_postgres::connect(other_db_url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("ROLLBACK PREPARED 'e2e-td-odd'")
+            .await
+            .unwrap();
+    });
+    superuser_sql(&format!("DROP ROLE IF EXISTS \"{login_name}\";"));
+
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            r#"In database U&"e2e_td_odd\001B[2J\0009db" it still has 1 prepared transaction(s)"#
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("odd\x1b[2J"), "stderr: {stderr:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn a_prepared_transaction_whose_gid_isnt_utf8_on_a_sql_ascii_database_is_rolled_back() {
     assert_prepared_transactions_enabled();
     create_sql_ascii_database();

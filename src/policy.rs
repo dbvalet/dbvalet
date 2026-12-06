@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::DatabaseAlias;
 use crate::config::{Config, DatabasePolicy, RoleGrant};
-use crate::runlog::name_label;
+use crate::runlog::role_key_label;
 
 /// A database's max_ttl when dbvalet.toml doesn't set `max_ttl_minutes`: 480 minutes.
 pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(480 * 60);
@@ -21,9 +21,8 @@ pub enum PolicyError {
         aliases: String,
     },
     #[error(
-        "the role `{}` isn't allowed for `{alias}`: dbvalet.toml allows {}",
-        name_label(.role),
-        name_label(.allowed)
+        "the role `{}` isn't allowed for `{alias}`: dbvalet.toml allows {allowed}",
+        role_key_label(.role)
     )]
     RoleNotAllowed {
         role: String,
@@ -56,14 +55,18 @@ pub fn choose_role<'a>(
     policy: &'a DatabasePolicy,
     requested: &str,
 ) -> Result<&'a RoleGrant, PolicyError> {
-    policy
-        .roles
-        .get(requested)
-        .ok_or_else(|| PolicyError::RoleNotAllowed {
+    policy.roles.get(requested).ok_or_else(|| {
+        let allowed: Vec<String> = policy
+            .roles
+            .keys()
+            .map(|role| role_key_label(role))
+            .collect();
+        PolicyError::RoleNotAllowed {
             role: requested.to_owned(),
             alias: alias.clone(),
-            allowed: join(policy.roles.keys().map(String::as_str)),
-        })
+            allowed: join(allowed.iter().map(String::as_str)),
+        }
+    })
 }
 
 /// The database's max_ttl, or [`DEFAULT_MAX_TTL`] when dbvalet.toml doesn't set one.
@@ -252,5 +255,20 @@ mod tests {
             err.to_string(),
             r"the role `w\u{1b}[2Jr` isn't allowed for `app`: dbvalet.toml allows k\u{1b}[2J\u{a}\u{9}x"
         );
+    }
+
+    #[test]
+    fn an_unlisted_role_is_refused_without_the_password_a_role_key_holds() {
+        let config = parse_for_test(
+            r#"
+            [databases.app.roles]
+            "postgresql://app:pw-key-secret-71@db.example.com/app" = { member_of = "g", read_only = true }
+            "#,
+        );
+        let (_, policy) = choose_database(&config, None).unwrap();
+        let err = choose_role(&alias("app"), policy, "writer").unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("pw-key-secret-71"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
     }
 }

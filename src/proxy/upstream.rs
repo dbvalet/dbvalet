@@ -86,7 +86,8 @@ pub(super) async fn connect_upstream<'a>(
     let tcp = tcp.ok_or_else(|| {
         let err = first_err.expect("dial_hosts is never empty");
         UpstreamRefusal::Failed(format!(
-            "dbvalet couldn't reach the database at {endpoint}: {err}"
+            "dbvalet couldn't reach the database at {}: {err}",
+            crate::runlog::name_label(endpoint.to_string())
         ))
     })?;
     let address = tcp.peer_addr().map_err(failed)?;

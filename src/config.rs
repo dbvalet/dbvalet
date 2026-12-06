@@ -196,7 +196,7 @@ pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<b
 }
 
 fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str(text).map_err(|err| omit_quoted_values(err.message()))
+    toml::from_str(text).map_err(|err| name_label(omit_quoted_values(err.message())))
 }
 
 /// Replaces double-quoted string literals in serde/TOML diagnostics so a credential pasted
@@ -518,6 +518,22 @@ mod tests {
         assert_eq!(
             err.to_string(),
             r"/work/ad\u{1b}[2J\u{a}\u{9}min/dbvalet.toml isn't valid: it lists no databases"
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_named_with_terminal_controls_is_reported_escaped() {
+        let err = parse(
+            r#"
+            [databases.app.roles]
+            reader = { member_of = "dbvalet_reader", read_only = true, "odd\u001B[2J\n\tfield" = 1 }
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.contains(r"odd\u{1b}[2J\u{a}\u{9}field"), "{err}");
+        assert!(
+            !err.contains('\x1b') && !err.contains('\n') && !err.contains('\t'),
+            "{err:?}"
         );
     }
 }
