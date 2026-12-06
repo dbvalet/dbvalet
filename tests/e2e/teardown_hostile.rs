@@ -379,6 +379,65 @@ fn a_write_run_whose_function_sits_where_the_admin_cant_grant_create_gives_oids_
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_refused_handover_for_a_group_named_with_a_backslash_prints_a_fix_for_that_exact_group() {
+    let dir = project_with_reader_and_admin("e2e-td-backslash", "CREATEROLE");
+    superuser_sql(
+        "DROP SCHEMA IF EXISTS e2e_td_bs_third CASCADE;
+         DROP ROLE IF EXISTS \"e2e_td_bs\\group\";
+         DROP ROLE IF EXISTS e2e_td_bs_owner;
+         CREATE ROLE \"e2e_td_bs\\group\" NOLOGIN;
+         GRANT \"e2e_td_bs\\group\" TO e2e_td_backslash WITH ADMIN OPTION;
+         CREATE ROLE e2e_td_bs_owner NOLOGIN;
+         CREATE SCHEMA e2e_td_bs_third AUTHORIZATION e2e_td_bs_owner;
+         GRANT USAGE, CREATE ON SCHEMA e2e_td_bs_third TO \"e2e_td_bs\\group\";",
+    );
+    std::fs::write(
+        dir.join("dbvalet.toml"),
+        "[databases.e2e-td-backslash.roles]\n\
+         writer = { member_of = \"e2e_td_bs\\\\group\", read_only = false }\n",
+    )
+    .unwrap();
+
+    // The schema's owner, not the run, takes the group's CREATE away after the function exists.
+    let out = run_as(
+        &dir,
+        "writer",
+        &format!(
+            "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtX \
+             -c 'CREATE FUNCTION e2e_td_bs_third.f() RETURNS int LANGUAGE sql AS $$SELECT 1$$' \
+             && psql '{SUPERUSER_URL}' -v ON_ERROR_STOP=1 -qAtX \
+             -c 'REVOKE CREATE ON SCHEMA e2e_td_bs_third FROM \"e2e_td_bs\\group\"'"
+        ),
+    );
+    let stderr = text(&out.stderr);
+    let login_name = printed(&text(&out.stdout), "login").to_owned();
+    let fix = format!(
+        "REASSIGN OWNED BY \"{login_name}\" TO \"e2e_td_bs\\group\"; \
+         DROP OWNED BY \"{login_name}\"; DROP ROLE \"{login_name}\";"
+    );
+    let printed_fix = stderr.contains(&fix);
+    let ran = Command::new("psql")
+        .args([SUPERUSER_URL, "-v", "ON_ERROR_STOP=1", "-c", &fix])
+        .output()
+        .unwrap();
+    let owned_by_the_group = superuser_count(
+        "SELECT count(*) FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
+         WHERE p.pronamespace = 'e2e_td_bs_third'::regnamespace AND r.rolname = $1",
+        "e2e_td_bs\\group",
+    );
+    let left_behind = logins_named(&login_name);
+    superuser_sql("DROP SCHEMA IF EXISTS e2e_td_bs_third CASCADE;");
+
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("(SQLSTATE DV001)"), "stderr: {stderr}");
+    assert!(printed_fix, "no {fix:?} in stderr: {stderr}");
+    assert!(ran.status.success(), "{fix}: {}", text(&ran.stderr));
+    assert_eq!(owned_by_the_group, 1);
+    assert_eq!(left_behind, 0);
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn a_write_run_that_shadows_a_catalog_function_in_the_admins_search_path_is_torn_down() {
     let dir = project_with_writer("e2e-td-shadow", "CREATEROLE");
     superuser_sql(

@@ -172,7 +172,13 @@ pub(super) fn describe_handover_error(err: &tokio_postgres::Error) -> String {
             "handing its schemas over to its group failed (SQLSTATE {})",
             code.code()
         ),
-        _ => describe_sql_error(err),
+        // shortcut: printed raw on purpose, since escaping would change the REASSIGN OWNED fix it
+        // carries; its names reach the terminal unescaped until dbvalet builds this message
+        // from the exact names itself.
+        _ => match err.as_db_error() {
+            Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
+            None => describe_sql_error(err),
+        },
     }
 }
 
