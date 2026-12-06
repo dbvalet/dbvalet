@@ -1070,13 +1070,6 @@ pub(crate) fn role_label(role: &str) -> String {
     redacted
 }
 
-/// How a role key from dbvalet.toml is shown in reports and errors: a pasted password redacted,
-/// as [`role_label`] does, then escaped as [`name_label`] escapes any name.
-pub(crate) fn role_key_label(role: &str) -> String {
-    let (redacted, _) = redact_command_argument(role);
-    name_label(redacted)
-}
-
 /// A name from a database, the keychain or a config file, or a path, on one line with its
 /// control characters escaped. Backslashes and line breaks are escaped too, so two different
 /// names never look the same. A path that isn't UTF-8 reads as [`Path::display`] shows it.

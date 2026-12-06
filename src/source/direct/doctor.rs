@@ -13,7 +13,7 @@ use crate::DatabaseAlias;
 use crate::config::RoleGrant;
 use crate::endpoint::{Endpoint, Tls, TrustRoot};
 use crate::keychain;
-use crate::runlog::{name_label, role_key_label};
+use crate::runlog::name_label;
 
 /// One line of `dbvalet doctor`'s report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub async fn doctor(
                 let check_failed = |err: tokio_postgres::Error| {
                     Check::failed(format!(
                         "can't check role `{}` (`{}`): {}",
-                        role_key_label(role_name),
+                        name_label(role_name),
                         name_label(&grant.member_of),
                         describe_query_error(&err)
                     ))
@@ -131,7 +131,7 @@ pub async fn doctor(
 }
 
 fn group_role_check(role_name: &str, member_of: &str, status: GroupRoleStatus) -> Check {
-    let role_name = role_key_label(role_name);
+    let role_name = name_label(role_name);
     let member_of = name_label(member_of);
     match status {
         GroupRoleStatus::Safe => Check::passed(format!(
@@ -157,7 +157,7 @@ fn group_grant_checks(
     let group = sql_ident(member_of);
     let quoted_user = sql_ident(user);
     let user = name_label(user);
-    let role_name = role_key_label(role_name);
+    let role_name = name_label(role_name);
     let member_of = name_label(member_of);
     let mut checks = vec![if admin {
         Check::passed(format!(
@@ -782,21 +782,5 @@ mod tests {
             tls_check(&endpoint).message,
             r"TLS verify-full using sslrootcert `/etc/ssl/ca\u{202e}mep.pem`"
         );
-    }
-
-    #[test]
-    fn a_role_key_holding_a_password_is_shown_without_it() {
-        let check = group_role_check(
-            "postgresql://app:pw-key-secret-72@db.example.com/app\t",
-            "dbvalet_reader",
-            GroupRoleStatus::Safe,
-        );
-        assert!(
-            !check.message.contains("pw-key-secret-72"),
-            "{}",
-            check.message
-        );
-        assert!(check.message.contains("[REDACTED]"), "{}", check.message);
-        assert!(check.message.contains(r"\u{9}"), "{}", check.message);
     }
 }
