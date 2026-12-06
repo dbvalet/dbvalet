@@ -79,6 +79,24 @@ fn run_as_superuser(sql: &str) {
     assert!(ran.status.success(), "{sql}: {}", text(&ran.stderr));
 }
 
+/// An admin role named with terminal controls: its name, how dbvalet shows it, and how printed
+/// SQL names it.
+struct HostileRole {
+    name: &'static str,
+    shown: &'static str,
+    sql: &'static str,
+}
+
+/// PostgreSQL 19 refuses a newline or carriage return in a role name on CREATE and RENAME, and
+/// pg_upgrade refuses an old cluster holding one, so from 19 the role holds only ESC and a tab.
+fn hostile_role(with_newline: HostileRole, from_19: HostileRole) -> HostileRole {
+    if server_version_num() >= 190000 {
+        from_19
+    } else {
+        with_newline
+    }
+}
+
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn doctor_shows_a_role_key_with_terminal_controls_escaped_in_text_and_json() {
@@ -124,9 +142,20 @@ fn doctor_shows_a_role_key_with_terminal_controls_escaped_in_text_and_json() {
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn doctor_names_an_admin_with_terminal_controls_escaped_and_its_advice_fixes_that_exact_role() {
     let alias = "e2e_esc_doctor_admin";
-    let user = "e2e_esc_doctor\x1b[2J\n\tadmin";
+    let role = hostile_role(
+        HostileRole {
+            name: "e2e_esc_doctor\x1b[2J\n\tadmin",
+            shown: r"e2e_esc_doctor\u{1b}[2J\u{a}\u{9}admin",
+            sql: r#"U&"e2e_esc_doctor\001B[2J\000A\0009admin""#,
+        },
+        HostileRole {
+            name: "e2e_esc_doctor\x1b[2J\tadmin",
+            shown: r"e2e_esc_doctor\u{1b}[2J\u{9}admin",
+            sql: r#"U&"e2e_esc_doctor\001B[2J\0009admin""#,
+        },
+    );
     create_reader_group();
-    store_admin(alias, user, "");
+    store_admin(alias, role.name, "");
     let dir = project(
         alias,
         &format!(
@@ -141,9 +170,10 @@ fn doctor_names_an_admin_with_terminal_controls_escaped_and_its_advice_fixes_tha
     assert!(!checked.status.success(), "doctor: {stdout}");
     assert!(!stdout.contains("doctor\x1b[2J"), "doctor: {stdout}");
     assert!(
-        stdout.contains(
-            r"FAIL `e2e_esc_doctor\u{1b}[2J\u{a}\u{9}admin` has neither SUPERUSER nor CREATEROLE"
-        ),
+        stdout.contains(&format!(
+            "FAIL `{}` has neither SUPERUSER nor CREATEROLE",
+            role.shown
+        )),
         "doctor: {stdout}"
     );
     let alter = advice(
@@ -153,20 +183,17 @@ fn doctor_names_an_admin_with_terminal_controls_escaped_and_its_advice_fixes_tha
         ", or use your provider's admin login",
     );
     let grant = advice(&stdout, "doesn't hold ADMIN on role `reader`", "GRANT", "");
-    assert_eq!(
-        alter,
-        r#"ALTER ROLE U&"e2e_esc_doctor\001B[2J\000A\0009admin" CREATEROLE"#
-    );
+    assert_eq!(alter, format!("ALTER ROLE {} CREATEROLE", role.sql));
     assert_eq!(
         grant,
-        r#"GRANT "dbvalet_reader" TO U&"e2e_esc_doctor\001B[2J\000A\0009admin" WITH ADMIN OPTION"#
+        format!("GRANT \"dbvalet_reader\" TO {} WITH ADMIN OPTION", role.sql)
     );
     run_as_superuser(alter);
     run_as_superuser(grant);
     assert_eq!(
         superuser_count(
             "SELECT count(*) FROM pg_roles WHERE rolname = $1 AND rolcreaterole",
-            user
+            role.name
         ),
         1
     );
@@ -175,7 +202,7 @@ fn doctor_names_an_admin_with_terminal_controls_escaped_and_its_advice_fixes_tha
             "SELECT count(*) FROM pg_auth_members
              WHERE roleid = 'dbvalet_reader'::regrole AND admin_option
                AND member = (SELECT oid FROM pg_roles WHERE rolname = $1)",
-            user
+            role.name
         ),
         1
     );
@@ -186,8 +213,19 @@ fn doctor_names_an_admin_with_terminal_controls_escaped_and_its_advice_fixes_tha
 fn init_refuses_an_admin_with_terminal_controls_escaped_and_its_advice_gives_that_role_createrole()
 {
     let alias = "e2e_esc_init_plain";
-    let user = "e2e_esc_init\x1b[2J\n\tplain";
-    store_admin(alias, user, "");
+    let role = hostile_role(
+        HostileRole {
+            name: "e2e_esc_init\x1b[2J\n\tplain",
+            shown: r"e2e_esc_init\u{1b}[2J\u{a}\u{9}plain",
+            sql: r#"U&"e2e_esc_init\001B[2J\000A\0009plain""#,
+        },
+        HostileRole {
+            name: "e2e_esc_init\x1b[2J\tplain",
+            shown: r"e2e_esc_init\u{1b}[2J\u{9}plain",
+            sql: r#"U&"e2e_esc_init\001B[2J\0009plain""#,
+        },
+    );
+    store_admin(alias, role.name, "");
     let dir = empty_project(alias);
 
     let refused = dbvalet_in(&dir, &["init", "--allow-plaintext", alias]);
@@ -195,9 +233,10 @@ fn init_refuses_an_admin_with_terminal_controls_escaped_and_its_advice_gives_tha
     let stderr = text(&refused.stderr);
     assert!(!refused.status.success(), "init: {stderr}");
     assert!(
-        stderr.contains(
-            r"`e2e_esc_init\u{1b}[2J\u{a}\u{9}plain` has neither SUPERUSER nor CREATEROLE"
-        ),
+        stderr.contains(&format!(
+            "`{}` has neither SUPERUSER nor CREATEROLE",
+            role.shown
+        )),
         "init: {stderr}"
     );
     assert!(!stderr.contains("init\x1b[2J"), "init: {stderr}");
@@ -207,11 +246,12 @@ fn init_refuses_an_admin_with_terminal_controls_escaped_and_its_advice_gives_tha
         "ALTER ROLE",
         ", or use your provider's admin login",
     );
+    assert_eq!(alter, format!("ALTER ROLE {} CREATEROLE", role.sql));
     run_as_superuser(alter);
     assert_eq!(
         superuser_count(
             "SELECT count(*) FROM pg_roles WHERE rolname = $1 AND rolcreaterole",
-            user
+            role.name
         ),
         1
     );
@@ -225,9 +265,20 @@ fn init_names_an_admin_with_terminal_controls_lacking_admin_escaped_and_its_gran
         return;
     }
     let alias = "e2e_esc_init_rights";
-    let user = "e2e_esc_init\x1b[2J\n\trights";
+    let role = hostile_role(
+        HostileRole {
+            name: "e2e_esc_init\x1b[2J\n\trights",
+            shown: r"e2e_esc_init\u{1b}[2J\u{a}\u{9}rights",
+            sql: r#"U&"e2e_esc_init\001B[2J\000A\0009rights""#,
+        },
+        HostileRole {
+            name: "e2e_esc_init\x1b[2J\trights",
+            shown: r"e2e_esc_init\u{1b}[2J\u{9}rights",
+            sql: r#"U&"e2e_esc_init\001B[2J\0009rights""#,
+        },
+    );
     create_reader_group();
-    store_admin(alias, user, "CREATEROLE");
+    store_admin(alias, role.name, "CREATEROLE");
     let dir = empty_project(alias);
 
     let refused = dbvalet_in(&dir, &["init", "--allow-plaintext", alias]);
@@ -235,13 +286,21 @@ fn init_names_an_admin_with_terminal_controls_lacking_admin_escaped_and_its_gran
     let stderr = text(&refused.stderr);
     assert!(!refused.status.success(), "init: {stderr}");
     assert!(
-        stderr.contains(
-            r"`e2e_esc_init\u{1b}[2J\u{a}\u{9}rights` lacks ADMIN OPTION, INHERIT, SET on dbvalet_reader"
-        ),
+        stderr.contains(&format!(
+            "`{}` lacks ADMIN OPTION, INHERIT, SET on dbvalet_reader",
+            role.shown
+        )),
         "init: {stderr}"
     );
     assert!(!stderr.contains("init\x1b[2J"), "init: {stderr}");
     let grant = advice(&stderr, "on dbvalet_reader: ask a superuser", "GRANT", "");
+    assert_eq!(
+        grant,
+        format!(
+            "GRANT dbvalet_reader TO {} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE",
+            role.sql
+        )
+    );
     run_as_superuser(grant);
     assert_eq!(
         superuser_count(
@@ -249,7 +308,7 @@ fn init_names_an_admin_with_terminal_controls_lacking_admin_escaped_and_its_gran
              WHERE roleid = 'dbvalet_reader'::regrole
                AND admin_option AND inherit_option AND set_option
                AND member = (SELECT oid FROM pg_roles WHERE rolname = $1)",
-            user
+            role.name
         ),
         1
     );
@@ -263,8 +322,12 @@ fn init_refuses_a_noinherit_admin_with_terminal_controls_escaped_and_its_advice_
         return;
     }
     let alias = "e2e_esc_init_noinherit";
-    let user = "e2e_esc_init\x1b[2J\n\tnoinherit";
-    store_admin(alias, user, "CREATEROLE NOINHERIT");
+    let role = HostileRole {
+        name: "e2e_esc_init\x1b[2J\n\tnoinherit",
+        shown: r"e2e_esc_init\u{1b}[2J\u{a}\u{9}noinherit",
+        sql: r#"U&"e2e_esc_init\001B[2J\000A\0009noinherit""#,
+    };
+    store_admin(alias, role.name, "CREATEROLE NOINHERIT");
     let dir = empty_project(alias);
 
     let refused = dbvalet_in(&dir, &["init", "--allow-plaintext", alias]);
@@ -272,8 +335,7 @@ fn init_refuses_a_noinherit_admin_with_terminal_controls_escaped_and_its_advice_
     let stderr = text(&refused.stderr);
     assert!(!refused.status.success(), "init: {stderr}");
     assert!(
-        stderr
-            .contains(r"the admin login `e2e_esc_init\u{1b}[2J\u{a}\u{9}noinherit` has NOINHERIT"),
+        stderr.contains(&format!("the admin login `{}` has NOINHERIT", role.shown)),
         "init: {stderr}"
     );
     assert!(!stderr.contains("init\x1b[2J"), "init: {stderr}");
@@ -283,11 +345,12 @@ fn init_refuses_a_noinherit_admin_with_terminal_controls_escaped_and_its_advice_
         "ALTER ROLE",
         &format!(", or run `dbvalet doctor {alias}`"),
     );
+    assert_eq!(alter, format!("ALTER ROLE {} INHERIT", role.sql));
     run_as_superuser(alter);
     assert_eq!(
         superuser_count(
             "SELECT count(*) FROM pg_roles WHERE rolname = $1 AND rolinherit",
-            user
+            role.name
         ),
         1
     );
@@ -297,9 +360,20 @@ fn init_refuses_a_noinherit_admin_with_terminal_controls_escaped_and_its_advice_
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn doctor_tells_a_nologin_admin_with_terminal_controls_sql_that_lets_that_exact_role_log_in() {
     let alias = "e2e_esc_nologin";
-    let user = "e2e_esc\x1b[2J\n\tnologin";
-    store_admin(alias, user, "SUPERUSER");
-    superuser_sql(&format!("ALTER ROLE \"{user}\" NOLOGIN"));
+    let role = hostile_role(
+        HostileRole {
+            name: "e2e_esc\x1b[2J\n\tnologin",
+            shown: r"e2e_esc\u{1b}[2J\u{a}\u{9}nologin",
+            sql: r#"U&"e2e_esc\001B[2J\000A\0009nologin""#,
+        },
+        HostileRole {
+            name: "e2e_esc\x1b[2J\tnologin",
+            shown: r"e2e_esc\u{1b}[2J\u{9}nologin",
+            sql: r#"U&"e2e_esc\001B[2J\0009nologin""#,
+        },
+    );
+    store_admin(alias, role.name, "SUPERUSER");
+    superuser_sql(&format!("ALTER ROLE \"{}\" NOLOGIN", role.name));
     let dir = empty_project(alias);
 
     let checked = dbvalet_in(&dir, &["doctor", "--allow-plaintext", alias]);
@@ -307,16 +381,17 @@ fn doctor_tells_a_nologin_admin_with_terminal_controls_sql_that_lets_that_exact_
     let stdout = text(&checked.stdout);
     assert!(!checked.status.success(), "doctor: {stdout}");
     assert!(
-        stdout.contains(r"FAIL `e2e_esc\u{1b}[2J\u{a}\u{9}nologin` can't connect"),
+        stdout.contains(&format!("FAIL `{}` can't connect", role.shown)),
         "doctor: {stdout}"
     );
     assert!(!stdout.contains("esc\x1b[2J"), "doctor: {stdout}");
     let alter = advice(&stdout, "isn't permitted to log in", "ALTER ROLE", "");
+    assert_eq!(alter, format!("ALTER ROLE {} LOGIN", role.sql));
     run_as_superuser(alter);
     assert_eq!(
         superuser_count(
             "SELECT count(*) FROM pg_roles WHERE rolname = $1 AND rolcanlogin",
-            user
+            role.name
         ),
         1
     );
@@ -326,10 +401,22 @@ fn doctor_tells_a_nologin_admin_with_terminal_controls_sql_that_lets_that_exact_
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn doctor_tells_an_admin_with_terminal_controls_and_a_wrong_password_sql_for_that_exact_role() {
     let alias = "e2e_esc_password";
-    let user = "e2e_esc\x1b[2J\n\tpassword";
-    store_admin(alias, user, "SUPERUSER");
+    let role = hostile_role(
+        HostileRole {
+            name: "e2e_esc\x1b[2J\n\tpassword",
+            shown: r"e2e_esc\u{1b}[2J\u{a}\u{9}password",
+            sql: r#"U&"e2e_esc\001B[2J\000A\0009password""#,
+        },
+        HostileRole {
+            name: "e2e_esc\x1b[2J\tpassword",
+            shown: r"e2e_esc\u{1b}[2J\u{9}password",
+            sql: r#"U&"e2e_esc\001B[2J\0009password""#,
+        },
+    );
+    store_admin(alias, role.name, "SUPERUSER");
     superuser_sql(&format!(
-        "ALTER ROLE \"{user}\" PASSWORD 'pw-changed' VALID UNTIL '2000-01-01'"
+        "ALTER ROLE \"{}\" PASSWORD 'pw-changed' VALID UNTIL '2000-01-01'",
+        role.name
     ));
     let dir = empty_project(alias);
 
@@ -337,17 +424,21 @@ fn doctor_tells_an_admin_with_terminal_controls_and_a_wrong_password_sql_for_tha
 
     let stdout = text(&checked.stdout);
     assert!(!checked.status.success(), "doctor: {stdout}");
+    assert!(
+        stdout.contains(&format!("FAIL `{}` can't connect", role.shown)),
+        "doctor: {stdout}"
+    );
     assert!(!stdout.contains("esc\x1b[2J"), "doctor: {stdout}");
     let alter = advice(&stdout, "password authentication failed", "ALTER ROLE", "");
     assert_eq!(
         alter,
-        r#"ALTER ROLE U&"e2e_esc\001B[2J\000A\0009password" VALID UNTIL 'infinity'"#
+        format!("ALTER ROLE {} VALID UNTIL 'infinity'", role.sql)
     );
     run_as_superuser(alter);
     assert_eq!(
         superuser_count(
             "SELECT count(*) FROM pg_roles WHERE rolname = $1 AND rolvaliduntil = 'infinity'",
-            user
+            role.name
         ),
         1
     );
