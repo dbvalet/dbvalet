@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::DatabaseAlias;
 use crate::config;
+use crate::runlog::name_label;
 use crate::runlog::{self, RunSummary};
 use crate::source::direct::{Check, InitReport};
 use crate::status::{EntryState, StatusEntry};
@@ -346,18 +347,25 @@ pub fn format_init(
 ) -> String {
     let schema_list = schemas
         .iter()
-        .map(|schema| format!("`{schema}`"))
+        .map(|schema| format!("`{}`", name_label(schema)))
         .collect::<Vec<_>>()
         .join(", ");
+    let database = name_label(&report.database);
+    let admin_user = name_label(admin_user);
+    let unreadable_tables: Vec<(String, i64)> = report
+        .unreadable_tables
+        .iter()
+        .map(|(schema, count)| (name_label(schema), *count))
+        .collect();
 
     if !mode.is_styled() {
         let mut out = String::new();
         let _ = writeln!(
             out,
             "dbvalet_reader can read the tables in {schema_list} of database `{}`.",
-            report.database
+            database
         );
-        for (schema, count) in &report.unreadable_tables {
+        for (schema, count) in &unreadable_tables {
             let _ = writeln!(
                 out,
                 "{count} existing tables in `{schema}` stay unreadable because another role \
@@ -371,14 +379,14 @@ pub fn format_init(
         );
         match config_outcome {
             InitConfigOutcome::Created(path) => {
-                let _ = writeln!(out, "\nCreated {} with a `reader` role.", path.display());
+                let _ = writeln!(out, "\nCreated {} with a `reader` role.", name_label(path));
             }
             InitConfigOutcome::AlreadyExists { path, entry } => {
                 let _ = writeln!(
                     out,
                     "\n{} already exists, so dbvalet left it unchanged. \
                      Add this entry to it if it's missing:\n\n{entry}",
-                    path.display()
+                    name_label(path)
                 );
             }
             InitConfigOutcome::CreateFailed { entry } => {
@@ -401,9 +409,9 @@ pub fn format_init(
     let _ = writeln!(
         out,
         "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  dbvalet_reader can read the tables in {schema_list} of database `{}`.",
-        report.database
+        database
     );
-    for (schema, count) in &report.unreadable_tables {
+    for (schema, count) in &unreadable_tables {
         let _ = writeln!(
             out,
             "{MUTED}│{MUTED:#}  {AMBER}!{AMBER:#}  {count} existing tables in `{schema}` stay unreadable because another role owns them"
@@ -422,7 +430,7 @@ pub fn format_init(
             let _ = writeln!(
                 out,
                 "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  Created {} with a `reader` role.",
-                path.display()
+                name_label(path)
             );
             let _ = writeln!(out, "{MUTED}│{MUTED:#}");
             let _ = writeln!(
@@ -435,7 +443,7 @@ pub fn format_init(
             let _ = writeln!(
                 out,
                 "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  {} already exists, left unchanged. Add if missing:",
-                path.display()
+                name_label(path)
             );
             let _ = writeln!(out, "{MUTED}│{MUTED:#}");
             for line in entry.lines() {
@@ -1449,5 +1457,35 @@ mod tests {
         assert!(rendered.contains("couldn't read the current directory"));
         assert!(rendered.contains("caused by:"));
         assert!(rendered.contains("permission denied"));
+    }
+
+    #[test]
+    fn init_summary_shows_names_and_paths_with_terminal_controls_escaped() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let report = InitReport {
+            database: "d\x1b[2Jb".to_owned(),
+            unreadable_tables: vec![("s\nch".to_owned(), 2)],
+        };
+        let path = Path::new("/work/p\tj/dbvalet.toml");
+
+        let out = format_init(
+            &alias,
+            "ad\x1b[2J\n\tmin",
+            &["s\nch".to_owned()],
+            &report,
+            &InitConfigOutcome::Created(path),
+            Duration::from_millis(5),
+            StyleMode::Plain,
+        );
+
+        assert_eq!(
+            out,
+            "dbvalet_reader can read the tables in `s\\u{a}ch` of database `d\\u{1b}[2Jb`.\n\
+             2 existing tables in `s\\u{a}ch` stay unreadable because another role owns them: \
+             their owner must GRANT SELECT on them TO dbvalet_reader.\n\
+             Tables that `ad\\u{1b}[2J\\u{a}\\u{9}min` creates later in `s\\u{a}ch` will be readable \
+             too. Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.\n\
+             \nCreated /work/p\\u{9}j/dbvalet.toml with a `reader` role.\n"
+        );
     }
 }

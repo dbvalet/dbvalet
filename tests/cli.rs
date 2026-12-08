@@ -141,6 +141,26 @@ fn project(name: &str, config: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn doctor_names_an_invalid_dbvalet_toml_by_its_path_with_terminal_controls_escaped() {
+    let dir = project("cli-test-path\x1b[2J\n\tdir", "databases = 1\n");
+
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .current_dir(&dir)
+        .args(["doctor", "cli-test-path"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains(r"cli-test-path\u{1b}[2J\u{a}\u{9}dir/dbvalet.toml isn't valid"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("path\x1b[2J"), "stderr: {stderr}");
+}
+
+#[test]
 fn run_with_an_unlisted_role_is_refused_before_reading_the_keychain_and_lists_the_allowed_roles() {
     let dir = project(
         "cli-test-unlisted-role",

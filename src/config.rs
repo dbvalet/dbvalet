@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::DatabaseAlias;
+use crate::runlog::name_label;
 
 pub const FILE_NAME: &str = "dbvalet.toml";
 const SECONDS_PER_MINUTE: u64 = 60;
@@ -46,17 +47,17 @@ pub struct RoleGrant {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("no {FILE_NAME} in {} or any directory above it", start.display())]
+    #[error("no {FILE_NAME} in {} or any directory above it", name_label(.start))]
     NotFound { start: PathBuf },
-    #[error("couldn't read {}", path.display())]
+    #[error("couldn't read {}", name_label(.path))]
     Read {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("{} isn't valid: {message}", path.display())]
+    #[error("{} isn't valid: {message}", name_label(.path))]
     Invalid { path: PathBuf, message: String },
-    #[error("couldn't write {}", path.display())]
+    #[error("couldn't write {}", name_label(.path))]
     Write {
         path: PathBuf,
         #[source]
@@ -195,7 +196,7 @@ pub fn append_entry(path: &Path, alias: &DatabaseAlias, entry: &str) -> Result<b
 }
 
 fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str(text).map_err(|err| omit_quoted_values(err.message()))
+    toml::from_str(text).map_err(|err| name_label(omit_quoted_values(err.message())))
 }
 
 /// Replaces double-quoted string literals in serde/TOML diagnostics so a credential pasted
@@ -506,5 +507,33 @@ mod tests {
         assert!(!err.contains(secret), "{err}");
         assert!(!err.contains("postgresql://"), "{err}");
         assert!(err.contains("<omitted>"), "{err}");
+    }
+
+    #[test]
+    fn a_config_path_with_terminal_controls_is_shown_escaped() {
+        let err = ConfigError::Invalid {
+            path: PathBuf::from("/work/ad\x1b[2J\n\tmin/dbvalet.toml"),
+            message: "it lists no databases".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            r"/work/ad\u{1b}[2J\u{a}\u{9}min/dbvalet.toml isn't valid: it lists no databases"
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_named_with_terminal_controls_is_reported_escaped() {
+        let err = parse(
+            r#"
+            [databases.app.roles]
+            reader = { member_of = "dbvalet_reader", read_only = true, "odd\u001B[2J\n\tfield" = 1 }
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.contains(r"odd\u{1b}[2J\u{a}\u{9}field"), "{err}");
+        assert!(
+            !err.contains('\x1b') && !err.contains('\n') && !err.contains('\t'),
+            "{err:?}"
+        );
     }
 }

@@ -361,7 +361,10 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 io::stderr(),
                                 "{}",
                                 ui::format_error(
-                                    &format_args!("couldn't create {}: {err}", path.display()),
+                                    &format_args!(
+                                        "couldn't create {}: {err}",
+                                        runlog::name_label(path)
+                                    ),
                                     stderr_mode
                                 )
                             );

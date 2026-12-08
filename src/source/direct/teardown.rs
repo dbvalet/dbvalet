@@ -5,7 +5,9 @@ use postgres_protocol::escape::escape_literal;
 use tokio_postgres::Client;
 use tokio_postgres::error::{Severity, SqlState};
 
-use super::{CREATEROLE_SELF_GRANT_VERSION_NUM, describe_sql_error, quote_ident, quote_literal};
+use super::{
+    CREATEROLE_SELF_GRANT_VERSION_NUM, describe_sql_error, quote_ident, quote_literal, sql_ident,
+};
 
 /// Why a login wasn't dropped.
 #[derive(Debug)]
@@ -170,7 +172,13 @@ pub(super) fn describe_handover_error(err: &tokio_postgres::Error) -> String {
             "handing its schemas over to its group failed (SQLSTATE {})",
             code.code()
         ),
-        _ => describe_sql_error(err),
+        // shortcut: printed raw on purpose, since escaping would change the REASSIGN OWNED fix it
+        // carries; its names reach the terminal unescaped until dbvalet builds this message
+        // from the exact names itself.
+        _ => match err.as_db_error() {
+            Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
+            None => describe_sql_error(err),
+        },
     }
 }
 
@@ -359,7 +367,7 @@ pub(super) async fn prepared_transactions_note(
         .iter()
         .map(|row| {
             let (database, count): (Vec<u8>, i64) = (row.get(0), row.get(1));
-            let database = quote_ident(&String::from_utf8_lossy(&database));
+            let database = sql_ident(&String::from_utf8_lossy(&database));
             format!(
                 ". In database {database} it still has {count} prepared transaction(s), which \
                  hold locks until they are finished: as a superuser, connect to {database}, list \
