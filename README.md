@@ -78,13 +78,13 @@ Ready. Start an agent with:
 Setup does four things:
 
 - It asks for the admin connection string, such as `postgresql://app_admin:<password>@db.example.test:5432/app`, and stores it in the OS keychain under `app`. The prompt hides what you type, and the string never goes in your repository.
-- It lists the database's schemas, so you pick the ones the agent may read (use Space to pick, Enter to go on). It creates the group role `dbvalet_reader` and lets it read the tables in them.
+- It lists the database's schemas, so you pick the ones to give read access to (use Space to pick, Enter to go on). It creates the group role `dbvalet_reader` if there's none, and lets it read the tables in them. Grants from an earlier run stay. If another role owns some of the tables, setup says how many stay unreadable.
 - It creates `dbvalet.toml`. If the file already exists without `app`, it shows the entry and asks before adding it.
 - It checks the result, as `dbvalet doctor` does. Most failed checks say how to fix them.
 
 Setup is safe to run again: it offers to keep the stored login, and leaves an entry already in `dbvalet.toml` as it is. It needs a terminal. For scripts, see [Step by step](#step-by-step-for-scripts).
 
-dbvalet always reaches the database over TLS and checks its certificate against the OS trust store. For a database on your own machine without TLS, add `--allow-plaintext` to `setup`, `doctor`, `init`, `run` and `gc`. It works only when the host is `localhost` or a loopback address such as `127.0.0.1` or `::1`.
+dbvalet always reaches the database over TLS and checks its certificate against the OS trust store, or against a CA file you name with `sslrootcert` in the connection string (see [Limits](#limits)). For a database on your own machine without TLS, add `--allow-plaintext` to `setup`, `doctor`, `init`, `run` and `gc`. It works only when the host is `localhost` or a loopback address such as `127.0.0.1` or `::1`.
 
 **2. Commit `dbvalet.toml`.** It lists the roles a run may use, and how long a run may keep its login (`max_ttl_minutes`, 8 hours by default). It holds no address or password, and a change to it shows up in review.
 
@@ -120,7 +120,7 @@ $ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
 ╰ dbvalet  dropped dbvalet_mbaujwlfy3pvali4 · 1 query · 247ms  (dbvalet log --last)
 ```
 
-On a terminal, dbvalet prints a line when the run starts and another when it has dropped the login. The first shows the database, the role, the proxy's address, how far ahead the login's password is kept valid (`ttl`) and the longest the run may keep the login (`max`). The last shows the login it dropped, how many queries the run sent and how long it took. Both go to stderr, so the command's own output is untouched. `--quiet` (`-q`) leaves them out; errors still print. When stderr isn't a terminal, dbvalet prints neither, as before.
+On a terminal, dbvalet prints a line when the run starts, and another once the command has exited and dbvalet has dropped the login. The first shows the database, the role, the proxy's address, how far ahead the login's password is kept valid (`ttl`) and the longest the run may keep the login (`max`). The last shows the login it dropped, how many queries the run log recorded (left out with `--no-sql-log`) and how long the run took. Both go to stderr, so the command's own output is untouched. `--quiet` (`-q`) leaves them out; errors still print. When stderr isn't a terminal, dbvalet prints neither, as before.
 
 `--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. Leave `--db` out on a terminal and dbvalet asks which one:
 
@@ -173,7 +173,7 @@ command: psql -c 'SELECT count(*) FROM orders'
 
 Add `--json` for scripts: `dbvalet log --json` prints the list, and `dbvalet log --last --json` one run with its statements.
 
-The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, isn't recorded. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
+The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, is logged as a marker instead of its text. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
 
 **5. See what's running.** `dbvalet status` lists the runs still going, and the logins that killed runs left behind. `--json` prints the same as JSON.
 
@@ -244,15 +244,15 @@ Tables and other objects the temporary login still owns are handed to the group 
 
 `dbvalet completions <zsh|bash|fish>` prints a completion script. To install it:
 
-- **zsh:** `mkdir -p ~/.zfunc && dbvalet completions zsh > ~/.zfunc/_dbvalet`, with `fpath=(~/.zfunc $fpath)` before `compinit` in your `~/.zshrc`.
-- **bash:** `echo 'eval "$(dbvalet completions bash)"' >> ~/.bashrc`
+- **zsh:** `mkdir -p ~/.zfunc && dbvalet completions zsh > ~/.zfunc/_dbvalet`. Your `~/.zshrc` needs `fpath=(~/.zfunc $fpath)`, then `autoload -Uz compinit && compinit`, if it doesn't load completions already.
+- **bash:** `echo 'eval "$(dbvalet completions bash)"' >> ~/.bashrc`. Where terminals start login shells, as on macOS, use `~/.bash_profile` instead.
 - **fish:** `mkdir -p ~/.config/fish/completions && dbvalet completions fish > ~/.config/fish/completions/dbvalet.fish`
 
 Then open a new shell.
 
 ## Colour
 
-On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then.
+On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then. JSON, and the one-line-per-run list `dbvalet log` prints when its output isn't a terminal, are never styled.
 
 ## What dbvalet promises
 
