@@ -17,7 +17,7 @@ Release notes for each dbvalet version. The release workflow copies a version's 
 ### Fixes
 
 - **More passwords are hidden in the run log.** Redacting a password written into SQL or a command's arguments is still best effort; `--no-sql-log` keeps both off disk. Newly hidden:
-  - in a connection URI, a `password=` value that contains a comma is now hidden whole, not only up to the comma. This also covers the role name on the start line (#135);
+  - in a connection URI, a `password` parameter whose value contains a comma is now hidden whole, not only up to the comma. This also covers the role name on the start line (#135);
   - in logged SQL and arguments, a password written with backslash escapes in an `E'…'` or `U&'…'` string, or split across string pieces continued on the next line (#140);
   - in a connection URI, a password with a space in its `user:password@` part (#144).
 - **`dbvalet login` and `dbvalet setup` won't point an alias at another database while dbvalet's records show a login on the old one**: a run still using it, or a killed run's login waiting for `dbvalet gc`. Replacing it then would leave that login where `gc` can't reach it (#148).
