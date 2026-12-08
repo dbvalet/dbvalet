@@ -122,7 +122,7 @@ $ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
 
 On a terminal, dbvalet prints a line when the run starts, and another once the command has exited and dbvalet has dropped the login. The first shows the database, the role, the proxy's address, how far ahead the login's password is kept valid (`ttl`) and the longest the run may keep the login (`max`). The last shows the login it dropped, how many queries the run log recorded (left out with `--no-sql-log`) and how long the run took. Both go to stderr, so the command's own output is untouched. `--quiet` (`-q`) leaves them out; errors still print. When stderr isn't a terminal, dbvalet prints neither, as before.
 
-`--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. Leave `--db` out on a terminal and dbvalet asks which one:
+`--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. Leave `--db` out when stdin and stderr are both terminals, and dbvalet asks which one:
 
 ```
 $ dbvalet run -- psql -Atc 'SELECT current_database()'
@@ -134,7 +134,7 @@ app
 ╰ dbvalet  dropped dbvalet_cyz37nnzmbuq2pjk · 1 query · 242ms  (dbvalet log --last)
 ```
 
-Without a terminal, dbvalet asks for `--db` instead. `run` returns the command's exit code.
+Otherwise dbvalet asks for `--db` instead. `run` returns the command's exit code.
 
 **4. Read the run log.** `dbvalet log` lists recent runs, newest first. On a terminal it shows a table, with each command cut to fit the line:
 
@@ -244,15 +244,15 @@ Tables and other objects the temporary login still owns are handed to the group 
 
 `dbvalet completions <zsh|bash|fish>` prints a completion script. To install it:
 
-- **zsh:** `mkdir -p ~/.zfunc && dbvalet completions zsh > ~/.zfunc/_dbvalet`. Your `~/.zshrc` needs `fpath=(~/.zfunc $fpath)`, then `autoload -Uz compinit && compinit`, if it doesn't load completions already.
-- **bash:** `echo 'eval "$(dbvalet completions bash)"' >> ~/.bashrc`. Where terminals start login shells, as on macOS, use `~/.bash_profile` instead.
-- **fish:** `mkdir -p ~/.config/fish/completions && dbvalet completions fish > ~/.config/fish/completions/dbvalet.fish`
+- **zsh:** `mkdir -p ~/.zfunc && dbvalet completions zsh > ~/.zfunc/_dbvalet`. Then add `fpath=(~/.zfunc $fpath)` to `~/.zshrc`, above any line that runs `compinit` (with oh-my-zsh, above `source $ZSH/oh-my-zsh.sh`). If nothing in `~/.zshrc` runs `compinit`, add `autoload -Uz compinit && compinit` below it.
+- **bash:** add `eval "$(dbvalet completions bash)"` to `~/.bashrc`. Where terminals start login shells, as on macOS, add it instead to whichever of `~/.bash_profile`, `~/.bash_login` and `~/.profile` exists, in that order, below any line that sets `PATH`. Don't create a new one while another exists: bash reads only the first it finds. In `~/.profile`, which other shells read too, write `[ -n "$BASH_VERSION" ] && eval "$(dbvalet completions bash)"`.
+- **fish:** run `mkdir -p $__fish_config_dir/completions && dbvalet completions fish > $__fish_config_dir/completions/dbvalet.fish` in fish.
 
 Then open a new shell.
 
 ## Colour
 
-On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then. JSON, and the one-line-per-run list `dbvalet log` prints when its output isn't a terminal, are never styled.
+On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then, where the output has a styled form. JSON, the one-line-per-run list `dbvalet log` prints when its output isn't a terminal, and one run's log are always plain.
 
 ## What dbvalet promises
 
