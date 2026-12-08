@@ -21,6 +21,8 @@ dbvalet runs on macOS and Linux. Install it with Homebrew:
 brew install dbvalet/tap/dbvalet
 ```
 
+To upgrade later, run `brew upgrade dbvalet`.
+
 Prebuilt archives with build attestations are on [GitHub Releases](https://github.com/dbvalet/dbvalet/releases).
 
 To build from source, use a Rust toolchain at least as new as the `rust-version` in [`Cargo.toml`](Cargo.toml). On Linux, install the D-Bus headers first (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu).
@@ -33,29 +35,58 @@ At run time, dbvalet keeps the admin login in the OS keychain: macOS Keychain, o
 
 ## Quick start
 
-You need a PostgreSQL 15 or later database you can reach, a login for it that is a superuser or has `CREATEROLE`, your agent (such as Claude Code) installed, and your project's Git repository as the current directory. On headless Linux, run these steps inside the unlocked keyring session. The database owner's login is usually the right one, because `init` must be able to grant read access to your tables.
+You need a PostgreSQL 15 or later database you can reach, a login for it that is a superuser or has `CREATEROLE`, your agent (such as Claude Code) installed, and your project's Git repository as the current directory. On headless Linux, run these steps inside the unlocked keyring session. The database owner's login is usually the right one, because dbvalet must be able to grant read access to your tables.
 
-**1. Store the admin login** in the keychain, under a short name such as `app`. It never goes in your repository.
-
-```
-$ dbvalet login app
-Admin connection string for `app`:
-Stored the admin login for `app` in the OS keychain.
-```
-
-Paste a connection string like `postgresql://app_admin:<password>@db.example.test:5432/app`. The prompt hides what you type. You can also pipe it in on stdin.
-
-dbvalet always reaches the database over TLS and checks its certificate against the OS trust store. For a database on your own machine without TLS, add `--allow-plaintext` to `doctor`, `init`, `run` and `gc`. It works only when the host is `localhost` or a loopback address such as `127.0.0.1` or `::1`.
-
-**2. Prepare the database.** `init` creates the group role `dbvalet_reader` and lets it read the tables in the schemas you name (`public` by default; repeat `--schema` for more). It creates `dbvalet.toml` if there's none. If there is one, it prints the entry to add to it.
+**1. Run `dbvalet setup`** and give the database a short name, such as `app`. Leave the name out and setup asks for one.
 
 ```
-$ dbvalet init app
-dbvalet_reader can read the tables in `public` of database `app`.
-Tables that `app_admin` creates later in `public` will be readable too. Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.
+$ dbvalet setup app
+┌  dbvalet setup
+│
+◇  Admin connection string
+│  ▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪
+│
+◇  Connecting to db.example.test:5432/app
+│
+◇  Schemas dbvalet_reader may read
+│  public
+│
+◆  Stored the admin login for `app` in the keychain
+│
+◆  dbvalet_reader can read the tables in public of database `app`
+│
+◆  Created /home/dev/shop/dbvalet.toml
+│
+└  Checking `app`
+╭ dbvalet doctor · app
+│
+│  ✓  the keychain holds an admin login for `app`
+│  ✓  `app_admin` connects to db.example.test:5432/app
+│  ✓  TLS verify-full using the OS trust store
+│  ✓  PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1) is 15 or later
+│  ✓  `app_admin` has CREATEROLE
+│  ✓  `app_admin` can end the sessions of logins it creates, because dbvalet sets createrole_self_grant on PostgreSQL 16 and later
+│  ✓  role `reader` (`dbvalet_reader`) has no dangerous attributes or memberships
+│  ✓  `app_admin` holds ADMIN on role `reader` (`dbvalet_reader`)
+│
+╰ 8 checks passed in 64ms
 
-Created /home/dev/shop/dbvalet.toml with a `reader` role.
+Ready. Start an agent with:
+  dbvalet run -- claude
 ```
+
+Setup does four things:
+
+- It asks for the admin connection string, such as `postgresql://app_admin:<password>@db.example.test:5432/app`, and stores it in the OS keychain under `app`. The prompt hides what you type, and the string never goes in your repository.
+- It lists the database's schemas, so you pick the ones to give read access to (use Space to pick, Enter to go on). It creates the group role `dbvalet_reader` if there's none, and lets it read the tables in them. Grants from an earlier run stay. If another role owns some of the tables, setup says how many stay unreadable.
+- It creates `dbvalet.toml`. If the file already exists without `app`, it shows the entry and asks before adding it.
+- It checks the result, as `dbvalet doctor` does. Most failed checks say how to fix them.
+
+Setup is safe to run again: it offers to keep the stored login, and leaves an entry already in `dbvalet.toml` as it is. It needs a terminal. For scripts, see [Step by step](#step-by-step-for-scripts).
+
+dbvalet always reaches the database over TLS and checks its certificate against the OS trust store, or against a CA file you name with `sslrootcert` in the connection string (see [Limits](#limits)). For a database on your own machine without TLS, add `--allow-plaintext` to `setup`, `doctor`, `init`, `run` and `gc`. It works only when the host is `localhost` or a loopback address such as `127.0.0.1` or `::1`.
+
+**2. Commit `dbvalet.toml`.** It lists the roles a run may use, and how long a run may keep its login (`max_ttl_minutes`, 8 hours by default). It holds no address or password, and a change to it shows up in review.
 
 ```toml
 [databases.app]
@@ -65,14 +96,123 @@ max_ttl_minutes = 480
 reader = { member_of = "dbvalet_reader", read_only = true }
 ```
 
-**3. Commit `dbvalet.toml`.** It lists the roles a run may use, and how long a run may keep its login (`max_ttl_minutes`, 8 hours by default). It holds no address or password, and a change to it shows up in review.
-
 ```
 git add dbvalet.toml
 git commit -m "Let agents read the app database through dbvalet"
 ```
 
-**4. Check the setup.** `doctor` checks the stored login, the server, the admin login's rights, and each role `dbvalet.toml` lists for the database. Most failed checks say how to fix them.
+**3. Run your agent.**
+
+```
+dbvalet run -- claude
+```
+
+Any command works. The child gets `DATABASE_URL` and the usual `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, all pointing at the proxy. For example, with `psql` and a table of your own:
+
+```
+$ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
+╭ dbvalet  app · reader (read-only) · 127.0.0.1:35013 · ttl 15m (max 8h)
+ count
+-------
+     3
+(1 row)
+
+╰ dbvalet  dropped dbvalet_mbaujwlfy3pvali4 · 1 query · 247ms  (dbvalet log --last)
+```
+
+On a terminal, dbvalet prints a line when the run starts, and another once the command has exited and dbvalet has dropped the login. The first shows the database, the role, the proxy's address, how far ahead the login's password is kept valid (`ttl`) and the longest the run may keep the login (`max`). The last shows the login it dropped, how many queries the run log recorded (left out with `--no-sql-log`) and how long the run took. Both go to stderr, so the command's own output is untouched. `--quiet` (`-q`) leaves them out; errors still print. When stderr isn't a terminal, dbvalet prints neither, as before.
+
+`--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. Leave `--db` out when stdin and stderr are both terminals, and dbvalet asks which one:
+
+```
+$ dbvalet run -- psql -Atc 'SELECT current_database()'
+◇  Which database?
+│  app
+│
+╭ dbvalet  app · reader (read-only) · 127.0.0.1:33977 · ttl 15m (max 8h)
+app
+╰ dbvalet  dropped dbvalet_cyz37nnzmbuq2pjk · 1 query · 242ms  (dbvalet log --last)
+```
+
+Otherwise dbvalet asks for `--db` instead. `run` returns the command's exit code.
+
+**4. Read the run log.** `dbvalet log` lists recent runs, newest first. On a terminal it shows a table, with each command cut to fit the line:
+
+```
+$ dbvalet log
+AGE     RUN ID            DB   ROLE    QUERIES  COMMAND
+0s ago  yegcqit5qwic5gce  app  reader  1        psql -c 'SELECT count(*) FROM orders'
+0s ago  jq3wjrmi3bucl57c  app  reader  0        dbvalet status
+```
+
+When the output goes to a file or another program, it's one line per run:
+
+```
+$ dbvalet log | cat
+2026-12-08T16:19:51Z  yegcqit5qwic5gce  app  reader  psql -c 'SELECT count(*) FROM orders'
+2026-12-08T16:19:51Z  jq3wjrmi3bucl57c  app  reader  dbvalet status
+```
+
+`dbvalet log --last` prints the newest run, and `dbvalet log <run-id>` prints any one:
+
+```
+$ dbvalet log --last
+run_id: yegcqit5qwic5gce
+started_at: 2026-12-08T16:19:51Z
+database: app
+role: reader
+valid_until: 2026-12-08T16:34:51.505198Z
+max_ttl: 480m
+sql_log: enabled
+pid: 12526
+proxy_port: 46533
+command: psql -c 'SELECT count(*) FROM orders'
+
+2026-12-08T16:19:51Z [Q] SELECT count(*) FROM orders
+```
+
+Add `--json` for scripts: `dbvalet log --json` prints the list, and `dbvalet log --last --json` one run with its statements.
+
+The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, is logged as a marker instead of its text. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
+
+**5. See what's running.** `dbvalet status` lists the runs still going, and the logins that killed runs left behind. `--json` prints the same as JSON.
+
+```
+$ dbvalet status
+STATE     DB   LOGIN                     ROLE    PROXY            PID    AGE
+orphaned  app  dbvalet_juhy6aiwjyzzuevm  reader  127.0.0.1:46091  12496  0s ago
+hint: 1 orphaned login waits for `dbvalet gc`
+```
+
+**6. Clean up after a crash.** If dbvalet itself is killed, its login stays behind. `dbvalet gc` drops it, and so does the next `dbvalet run` on that database. `gc --json` reports what it did as JSON.
+
+```
+$ dbvalet gc
+`app`: dropped the leftover login `dbvalet_juhy6aiwjyzzuevm`
+```
+
+### Step by step, for scripts
+
+`setup` does what these three commands do. Each works without a terminal.
+
+**`dbvalet login`** stores the admin login in the keychain. It reads the connection string from a hidden prompt, or from stdin when that isn't a terminal, as here with the string in `ADMIN_URL`:
+
+```
+$ printf '%s' "$ADMIN_URL" | dbvalet login app
+Stored the admin login for `app` in the OS keychain.
+```
+
+**`dbvalet init`** creates the group role `dbvalet_reader` and lets it read the tables in the schemas you name (`public` by default; repeat `--schema` for more). It creates `dbvalet.toml` if there's none. If there is one, it prints the entry to add to it.
+
+```
+$ dbvalet init app
+dbvalet_reader can read the tables in `public` of database `app`.
+Tables that `app_admin` creates later in `public` will be readable too. Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.
+
+Created /home/dev/shop/dbvalet.toml with a `reader` role.
+```
+
+**`dbvalet doctor`** checks the stored login, the server, the admin login's rights, and each role `dbvalet.toml` lists for the database. `--json` prints the checks as JSON.
 
 ```
 $ dbvalet doctor app
@@ -86,51 +226,7 @@ ok   role `reader` (`dbvalet_reader`) has no dangerous attributes or memberships
 ok   `app_admin` holds ADMIN on role `reader` (`dbvalet_reader`)
 ```
 
-**5. Run your agent.**
-
-```
-dbvalet run -- claude
-```
-
-Any command works. The child gets `DATABASE_URL` and the usual `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, all pointing at the proxy. For example, with `psql` and a table of your own:
-
-```
-$ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
- count
--------
-     3
-(1 row)
-```
-
-`--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. `run` returns the command's exit code.
-
-**6. Read the run log.** `dbvalet log` lists recent runs, newest first. `dbvalet log <run-id>` prints one.
-
-```
-$ dbvalet log
-2026-11-30T11:01:16Z  scpoghtauhiujcuq  app  reader  psql -c 'SELECT count(*) FROM orders'
-
-$ dbvalet log scpoghtauhiujcuq
-run_id: scpoghtauhiujcuq
-started_at: 2026-11-30T11:01:16Z
-database: app
-role: reader
-valid_until: 2026-11-30T11:16:16.750697Z
-max_ttl: 480m
-sql_log: enabled
-command: psql -c 'SELECT count(*) FROM orders'
-
-2026-11-30T11:01:16Z [Q] SELECT count(*) FROM orders
-```
-
-The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, isn't recorded. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
-
-**7. Clean up after a crash.** If dbvalet itself is killed, its login stays behind. `dbvalet gc` drops it, and so does the next `dbvalet run` on that database.
-
-```
-$ dbvalet gc
-`app`: dropped the leftover login `dbvalet_f3oxlbbh7hr266nv`
-```
+These examples show the plain output that scripts get. On a terminal, `init`, `doctor` and `gc` draw it in a frame, as setup does above.
 
 ### A role that can write
 
@@ -143,6 +239,20 @@ writer = { member_of = "app_writer", read_only = false }
 Run `dbvalet doctor app` again. It fails a group role that is, or belongs to, a superuser, a role with `CREATEROLE`, `BYPASSRLS` or `REPLICATION`, or a built-in `pg_*` role, and `run` refuses one too. `doctor` also checks that the admin login holds the rights `run` needs on the group role. If it doesn't, `doctor` prints the `GRANT` to run as a superuser. Start a write run with `dbvalet run --role writer -- claude`.
 
 Tables and other objects the temporary login still owns are handed to the group role before the login is dropped.
+
+## Shell completions
+
+`dbvalet completions <zsh|bash|fish>` prints a completion script. To install it:
+
+- **zsh:** `mkdir -p ~/.zfunc && dbvalet completions zsh > ~/.zfunc/_dbvalet`. Then add `fpath=(~/.zfunc $fpath)` to `~/.zshrc`, above any line that runs `compinit` (with oh-my-zsh, above `source $ZSH/oh-my-zsh.sh`). If nothing in `~/.zshrc` runs `compinit`, add `autoload -Uz compinit && compinit` below it.
+- **bash:** add `eval "$(dbvalet completions bash)"` to `~/.bashrc`. Where terminals start login shells, as on macOS, add it instead to whichever of `~/.bash_profile`, `~/.bash_login` and `~/.profile` exists, in that order, below any line that sets `PATH`. Don't create a new one while another exists: bash reads only the first it finds. In `~/.profile`, which other shells read too, write `[ -n "$BASH_VERSION" ] && eval "$(dbvalet completions bash)"`.
+- **fish:** run `mkdir -p $__fish_config_dir/completions && dbvalet completions fish > $__fish_config_dir/completions/dbvalet.fish` in fish.
+
+Then open a new shell.
+
+## Colour
+
+On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then, where the output has a styled form. JSON, the one-line-per-run list `dbvalet log` prints when its output isn't a terminal, and one run's log are always plain.
 
 ## What dbvalet promises
 
