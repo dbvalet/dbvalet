@@ -117,9 +117,10 @@ pub(crate) fn project_with_reader(alias: &str) -> PathBuf {
 pub(crate) fn project_with_reader_and_admin(alias: &str, attributes: &str) -> PathBuf {
     create_reader_group();
     let admin = alias.replace('-', "_");
-    superuser_sql(&drop_owned_if_exists(&admin));
+    let drop_admin_grants = drop_owned_if_exists(&admin);
     superuser_sql(&format!(
-        "DROP ROLE IF EXISTS {admin};
+        "{drop_admin_grants}
+         DROP ROLE IF EXISTS {admin};
          CREATE ROLE {admin} LOGIN {attributes} PASSWORD 'pw-{alias}-admin';
          GRANT dbvalet_reader TO {admin} WITH ADMIN OPTION;"
     ));

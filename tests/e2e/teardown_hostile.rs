@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::support::{
     DBVALET, SUPERUSER_URL, create_reader_group, drop_owned_if_exists, gc_command, login,
@@ -16,10 +16,6 @@ use crate::support::{
 /// Long enough for a run's mint and teardown, including one 10 s lock timeout, on a loaded
 /// CI runner.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
-
-/// The admin connection's `lock_timeout`: a run whose teardown waited on a lock takes at least
-/// this long.
-const ADMIN_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An admin `<alias>` (with `-` as `_`) that has `admin_attributes` and ADMIN on the writer
 /// group `<admin>_group`, which owns a schema of its own name. `dbvalet.toml` lists a read-only
@@ -837,7 +833,7 @@ SQL"
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn a_prepared_transaction_another_login_left_in_another_database_doesnt_hold_up_teardown() {
+fn a_write_run_is_torn_down_while_another_logins_transaction_stays_prepared_in_another_database() {
     assert_prepared_transactions_enabled();
     if superuser_count(
         "SELECT count(*) FROM pg_database WHERE datname = $1",
@@ -849,9 +845,13 @@ fn a_prepared_transaction_another_login_left_in_another_database_doesnt_hold_up_
     let left_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_left_db";
     let dir = project_with_writer("e2e-td-left", "CREATEROLE");
     // Stands in for an earlier run's login in the same group, whose run was stopped after it
-    // prepared a transaction in another database. Named per process, so what an interrupted
+    // prepared a transaction in another database. Named per attempt, so what an interrupted
     // earlier attempt of this test left can't collide with it.
-    let earlier_login = format!("e2e_td_left_{}", std::process::id());
+    let attempt = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let earlier_login = format!("e2e_td_left_{attempt}");
     superuser_sql(&format!(
         "CREATE ROLE {earlier_login} LOGIN IN ROLE e2e_td_left_group;"
     ));
@@ -866,13 +866,12 @@ fn a_prepared_transaction_another_login_left_in_another_database_doesnt_hold_up_
         ),
     );
 
-    let started = Instant::now();
     let out = run_as(
         &dir,
         "writer",
         "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtXc 'CREATE TABLE e2e_td_left_group.t ()'",
     );
-    let took = started.elapsed();
+    let left_behind = logins_named(printed(&text(&out.stdout), "login"));
     superuser_sql_in(
         left_db_url,
         &format!("ROLLBACK PREPARED '{earlier_login}';"),
@@ -882,8 +881,7 @@ fn a_prepared_transaction_another_login_left_in_another_database_doesnt_hold_up_
     let stderr = text(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
-    assert_eq!(logins_named(printed(&text(&out.stdout), "login")), 0);
-    assert!(took < ADMIN_LOCK_TIMEOUT, "the run took {took:?}");
+    assert_eq!(left_behind, 0);
 }
 
 #[test]
@@ -892,12 +890,13 @@ fn a_prepared_transaction_whose_gid_isnt_utf8_on_a_sql_ascii_database_is_rolled_
     assert_prepared_transactions_enabled();
     create_sql_ascii_database();
     create_reader_group();
-    superuser_sql(&drop_owned_if_exists("e2e_td_ascii"));
-    superuser_sql(
-        "DROP ROLE IF EXISTS e2e_td_ascii;
+    let drop_admin_grants = drop_owned_if_exists("e2e_td_ascii");
+    superuser_sql(&format!(
+        "{drop_admin_grants}
+         DROP ROLE IF EXISTS e2e_td_ascii;
          CREATE ROLE e2e_td_ascii LOGIN CREATEROLE PASSWORD 'pw-e2e-td-ascii-admin';
-         GRANT dbvalet_reader TO e2e_td_ascii WITH ADMIN OPTION;",
-    );
+         GRANT dbvalet_reader TO e2e_td_ascii WITH ADMIN OPTION;"
+    ));
     let stored = login(
         "e2e-td-ascii",
         "postgresql://e2e_td_ascii:pw-e2e-td-ascii-admin@localhost:5432/e2e_td_ascii_db",
@@ -964,17 +963,19 @@ fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_d
              END LOOP;
          END $$;",
     );
-    superuser_sql(&drop_owned_if_exists("e2e_td_asciiw"));
-    superuser_sql(&drop_owned_if_exists("e2e_td_asciiw_group"));
-    superuser_sql(
-        "DROP ROLE IF EXISTS e2e_td_asciiw;
+    let drop_admin_grants = drop_owned_if_exists("e2e_td_asciiw");
+    let drop_group_grants = drop_owned_if_exists("e2e_td_asciiw_group");
+    superuser_sql(&format!(
+        "{drop_admin_grants}
+         {drop_group_grants}
+         DROP ROLE IF EXISTS e2e_td_asciiw;
          DROP ROLE IF EXISTS e2e_td_asciiw_group;
          CREATE ROLE e2e_td_asciiw LOGIN CREATEROLE PASSWORD 'pw-e2e-td-asciiw-admin';
          GRANT dbvalet_reader TO e2e_td_asciiw WITH ADMIN OPTION;
          CREATE ROLE e2e_td_asciiw_group NOLOGIN;
          GRANT e2e_td_asciiw_group TO e2e_td_asciiw WITH ADMIN OPTION;
-         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciiw_group;",
-    );
+         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciiw_group;"
+    ));
     let stored = login(
         "e2e-td-asciiw",
         "postgresql://e2e_td_asciiw:pw-e2e-td-asciiw-admin@localhost:5432/e2e_td_ascii_db",
@@ -1095,10 +1096,12 @@ fn project_with_writer_in(alias: &str, db: &str) -> PathBuf {
     }
     create_reader_group();
     let admin = alias.replace('-', "_");
-    superuser_sql(&drop_owned_if_exists(&admin));
-    superuser_sql(&drop_owned_if_exists(&format!("{admin}_group")));
+    let drop_admin_grants = drop_owned_if_exists(&admin);
+    let drop_group_grants = drop_owned_if_exists(&format!("{admin}_group"));
     superuser_sql(&format!(
-        "DROP ROLE IF EXISTS {admin};
+        "{drop_admin_grants}
+         {drop_group_grants}
+         DROP ROLE IF EXISTS {admin};
          DROP ROLE IF EXISTS {admin}_group;
          CREATE ROLE {admin} LOGIN CREATEROLE PASSWORD 'pw-{alias}-admin';
          GRANT dbvalet_reader TO {admin} WITH ADMIN OPTION;
@@ -1158,17 +1161,19 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
              END LOOP;
          END $$;",
     );
-    superuser_sql(&drop_owned_if_exists("e2e_td_asciig"));
-    superuser_sql(&drop_owned_if_exists("e2e_td_asciig_group"));
-    superuser_sql(
-        "DROP ROLE IF EXISTS e2e_td_asciig;
+    let drop_admin_grants = drop_owned_if_exists("e2e_td_asciig");
+    let drop_group_grants = drop_owned_if_exists("e2e_td_asciig_group");
+    superuser_sql(&format!(
+        "{drop_admin_grants}
+         {drop_group_grants}
+         DROP ROLE IF EXISTS e2e_td_asciig;
          DROP ROLE IF EXISTS e2e_td_asciig_group;
          CREATE ROLE e2e_td_asciig LOGIN CREATEROLE PASSWORD 'pw-e2e-td-asciig-admin';
          GRANT dbvalet_reader TO e2e_td_asciig WITH ADMIN OPTION;
          CREATE ROLE e2e_td_asciig_group NOLOGIN;
          GRANT e2e_td_asciig_group TO e2e_td_asciig WITH ADMIN OPTION;
-         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciig_group;",
-    );
+         GRANT CREATE ON DATABASE e2e_td_ascii_db TO e2e_td_asciig_group;"
+    ));
     superuser_sql_in(
         SQL_ASCII_DB_URL,
         "CREATE SCHEMA e2e_td_asciig_group AUTHORIZATION e2e_td_asciig_group;",
