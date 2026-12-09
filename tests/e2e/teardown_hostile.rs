@@ -5,17 +5,21 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::support::{
-    DBVALET, SUPERUSER_URL, create_reader_group, gc_command, login, output_within, printed,
-    project_with_reader_and_admin, runtime, server_version_num, superuser_count, superuser_sql,
-    sweeping, text,
+    DBVALET, SUPERUSER_URL, create_reader_group, drop_owned_if_exists, gc_command, login,
+    output_within, printed, project_with_reader_and_admin, runtime, server_version_num,
+    superuser_count, superuser_sql, sweeping, text,
 };
 
 /// Long enough for a run's mint and teardown, including one 10 s lock timeout, on a loaded
 /// CI runner.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
+
+/// The admin connection's `lock_timeout`: a run whose teardown waited on a lock takes at least
+/// this long.
+const ADMIN_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An admin `<alias>` (with `-` as `_`) that has `admin_attributes` and ADMIN on the writer
 /// group `<admin>_group`, which owns a schema of its own name. `dbvalet.toml` lists a read-only
@@ -23,8 +27,10 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 fn project_with_writer(alias: &str, admin_attributes: &str) -> PathBuf {
     let dir = project_with_reader_and_admin(alias, admin_attributes);
     let admin = alias.replace('-', "_");
+    let drop_group_grants = drop_owned_if_exists(&format!("{admin}_group"));
     superuser_sql(&format!(
         "DROP SCHEMA IF EXISTS {admin}_group CASCADE;
+         {drop_group_grants}
          DROP ROLE IF EXISTS {admin}_group;
          CREATE ROLE {admin}_group NOLOGIN;
          CREATE SCHEMA {admin}_group AUTHORIZATION {admin}_group;
@@ -716,7 +722,8 @@ fn a_prepared_transaction_in_another_database_is_described_without_its_gid() {
 
     // An operator's session in the other database leaves a transaction prepared as the login
     // that holds a lock on its role, which the run's own database can't release. Its gid carries
-    // the run's token and a terminal escape, neither of which dbvalet may print.
+    // the run's token and a terminal escape, neither of which dbvalet may print. The table is
+    // named per login, so one an interrupted earlier attempt left prepared can't block this one.
     let out = run_as(
         &dir,
         "reader",
@@ -724,8 +731,8 @@ fn a_prepared_transaction_in_another_database_is_described_without_its_gid() {
             "echo login=$PGUSER; echo token=$PGPASSWORD; \
              psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
 BEGIN;
-CREATE TABLE e2e_td_other_t ();
-ALTER TABLE e2e_td_other_t OWNER TO \"$PGUSER\";
+CREATE TABLE \"$PGUSER\" ();
+ALTER TABLE \"$PGUSER\" OWNER TO \"$PGUSER\";
 SET LOCAL ROLE \"$PGUSER\";
 PREPARE TRANSACTION 'e2e-td-other-$PGPASSWORD-\x1b[31m';
 SQL"
@@ -788,6 +795,8 @@ fn a_prepared_transaction_in_a_database_named_with_terminal_controls_names_it_es
     let other_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_odd%1B%5B2J%09db";
     let dir = project_with_writer("e2e-td-odd-db", "CREATEROLE");
 
+    // The table and gid are named per login, so a transaction an interrupted earlier attempt left
+    // prepared can't block this one.
     let out = run_as(
         &dir,
         "reader",
@@ -795,10 +804,10 @@ fn a_prepared_transaction_in_a_database_named_with_terminal_controls_names_it_es
             "echo login=$PGUSER; \
              psql '{other_db_url}' -v ON_ERROR_STOP=1 -qAtX <<SQL
 BEGIN;
-CREATE TABLE e2e_td_odd_t ();
-ALTER TABLE e2e_td_odd_t OWNER TO \"$PGUSER\";
+CREATE TABLE \"$PGUSER\" ();
+ALTER TABLE \"$PGUSER\" OWNER TO \"$PGUSER\";
 SET LOCAL ROLE \"$PGUSER\";
-PREPARE TRANSACTION 'e2e-td-odd';
+PREPARE TRANSACTION 'e2e-td-odd-$PGUSER';
 SQL"
         ),
     );
@@ -810,7 +819,7 @@ SQL"
             .unwrap();
         tokio::spawn(connection);
         client
-            .batch_execute("ROLLBACK PREPARED 'e2e-td-odd'")
+            .batch_execute(&format!("ROLLBACK PREPARED 'e2e-td-odd-{login_name}'"))
             .await
             .unwrap();
     });
@@ -828,10 +837,62 @@ SQL"
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn a_prepared_transaction_another_login_left_in_another_database_doesnt_hold_up_teardown() {
+    assert_prepared_transactions_enabled();
+    if superuser_count(
+        "SELECT count(*) FROM pg_database WHERE datname = $1",
+        "e2e_td_left_db",
+    ) == 0
+    {
+        superuser_sql("CREATE DATABASE e2e_td_left_db;");
+    }
+    let left_db_url = "postgresql://postgres:e2e-throwaway@localhost:5432/e2e_td_left_db";
+    let dir = project_with_writer("e2e-td-left", "CREATEROLE");
+    // Stands in for an earlier run's login in the same group, whose run was stopped after it
+    // prepared a transaction in another database. Named per process, so what an interrupted
+    // earlier attempt of this test left can't collide with it.
+    let earlier_login = format!("e2e_td_left_{}", std::process::id());
+    superuser_sql(&format!(
+        "CREATE ROLE {earlier_login} LOGIN IN ROLE e2e_td_left_group;"
+    ));
+    superuser_sql_in(
+        left_db_url,
+        &format!(
+            "BEGIN;
+             CREATE TABLE {earlier_login} ();
+             ALTER TABLE {earlier_login} OWNER TO {earlier_login};
+             SET LOCAL ROLE {earlier_login};
+             PREPARE TRANSACTION '{earlier_login}';"
+        ),
+    );
+
+    let started = Instant::now();
+    let out = run_as(
+        &dir,
+        "writer",
+        "echo login=$PGUSER; psql -v ON_ERROR_STOP=1 -qAtXc 'CREATE TABLE e2e_td_left_group.t ()'",
+    );
+    let took = started.elapsed();
+    superuser_sql_in(
+        left_db_url,
+        &format!("ROLLBACK PREPARED '{earlier_login}';"),
+    );
+    superuser_sql(&format!("DROP ROLE {earlier_login};"));
+
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("dbvalet:"), "stderr: {stderr}");
+    assert_eq!(logins_named(printed(&text(&out.stdout), "login")), 0);
+    assert!(took < ADMIN_LOCK_TIMEOUT, "the run took {took:?}");
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn a_prepared_transaction_whose_gid_isnt_utf8_on_a_sql_ascii_database_is_rolled_back() {
     assert_prepared_transactions_enabled();
     create_sql_ascii_database();
     create_reader_group();
+    superuser_sql(&drop_owned_if_exists("e2e_td_ascii"));
     superuser_sql(
         "DROP ROLE IF EXISTS e2e_td_ascii;
          CREATE ROLE e2e_td_ascii LOGIN CREATEROLE PASSWORD 'pw-e2e-td-ascii-admin';
@@ -903,6 +964,8 @@ fn a_write_run_whose_own_schema_name_isnt_utf8_on_a_sql_ascii_database_is_torn_d
              END LOOP;
          END $$;",
     );
+    superuser_sql(&drop_owned_if_exists("e2e_td_asciiw"));
+    superuser_sql(&drop_owned_if_exists("e2e_td_asciiw_group"));
     superuser_sql(
         "DROP ROLE IF EXISTS e2e_td_asciiw;
          DROP ROLE IF EXISTS e2e_td_asciiw_group;
@@ -1032,6 +1095,8 @@ fn project_with_writer_in(alias: &str, db: &str) -> PathBuf {
     }
     create_reader_group();
     let admin = alias.replace('-', "_");
+    superuser_sql(&drop_owned_if_exists(&admin));
+    superuser_sql(&drop_owned_if_exists(&format!("{admin}_group")));
     superuser_sql(&format!(
         "DROP ROLE IF EXISTS {admin};
          DROP ROLE IF EXISTS {admin}_group;
@@ -1093,6 +1158,8 @@ fn a_write_run_that_gives_its_groups_schema_a_name_that_isnt_utf8_is_torn_down()
              END LOOP;
          END $$;",
     );
+    superuser_sql(&drop_owned_if_exists("e2e_td_asciig"));
+    superuser_sql(&drop_owned_if_exists("e2e_td_asciig_group"));
     superuser_sql(
         "DROP ROLE IF EXISTS e2e_td_asciig;
          DROP ROLE IF EXISTS e2e_td_asciig_group;

@@ -38,6 +38,18 @@ pub(crate) fn superuser_sql(sql: &str) {
     });
 }
 
+/// SQL that, when `role` exists, drops what it owns in this database and revokes its grants: those
+/// to it, on databases included, and the role memberships it granted. A test stopped before its
+/// own cleanup can leave one, as can a login its stopped run never dropped, and any of them stops
+/// the next attempt's `DROP ROLE`.
+pub(crate) fn drop_owned_if_exists(role: &str) -> String {
+    format!(
+        "DO $$ BEGIN
+             IF to_regrole('{role}') IS NOT NULL THEN EXECUTE 'DROP OWNED BY {role}'; END IF;
+         END $$;"
+    )
+}
+
 pub(crate) fn server_version_num() -> i32 {
     runtime().block_on(async {
         let (client, connection) = tokio_postgres::connect(SUPERUSER_URL, tokio_postgres::NoTls)
@@ -105,6 +117,7 @@ pub(crate) fn project_with_reader(alias: &str) -> PathBuf {
 pub(crate) fn project_with_reader_and_admin(alias: &str, attributes: &str) -> PathBuf {
     create_reader_group();
     let admin = alias.replace('-', "_");
+    superuser_sql(&drop_owned_if_exists(&admin));
     superuser_sql(&format!(
         "DROP ROLE IF EXISTS {admin};
          CREATE ROLE {admin} LOGIN {attributes} PASSWORD 'pw-{alias}-admin';
