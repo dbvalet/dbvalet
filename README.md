@@ -6,7 +6,7 @@ A valet key for your database. Hand it to your AI agent, not the master key.
 dbvalet run --role reader -- claude
 ```
 
-dbvalet gives an AI coding agent (Claude Code, Codex, Cursor, or any command) a temporary PostgreSQL login for one run:
+dbvalet gives an AI coding agent (Claude Code, Codex, Grok Build, or any command) a temporary PostgreSQL login for one run:
 
 - The agent connects through a local proxy with a per-run token. dbvalet never hands it a real password.
 - By default the login is set up for reading: it joins a group role that `init` grants `SELECT`, and its transactions start read-only. The database's grants decide what it can actually do.
