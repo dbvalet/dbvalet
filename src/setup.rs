@@ -119,7 +119,13 @@ async fn walk(
     // dbvalet's own --color and NO_COLOR decision instead.
     console::set_colors_enabled(stderr_mode.is_styled());
     console::set_colors_enabled_stderr(stderr_mode.is_styled());
-    cliclack::intro("dbvalet setup").map_err(prompt_failed)?;
+    let (_, columns) = console::Term::stderr().size();
+    match ui::format_setup_header(alias.as_ref(), usize::from(columns), stderr_mode) {
+        Some(header) => io::stderr()
+            .write_all(header.as_bytes())
+            .map_err(prompt_failed)?,
+        None => cliclack::intro("dbvalet setup").map_err(prompt_failed)?,
+    }
 
     let alias = match alias {
         Some(alias) => alias,
@@ -255,7 +261,8 @@ fn ask_connection_string(
     let checked_alias = alias.clone();
     // Ctrl-C between key reads arrives as a key, so it cancels instead of killing setup here.
     let _keys_only = EchoOff::start(LocalFlags::ISIG).map_err(SetupError::Prompt)?;
-    cliclack::password("Admin connection string")
+    let (_, columns) = console::Term::stderr().size();
+    cliclack::password(ui::format_connection_string_prompt(usize::from(columns)))
         .validate(move |input: &String| {
             keychain::check(
                 &checked_alias,

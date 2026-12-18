@@ -13,11 +13,13 @@ use tokio::task::JoinHandle;
 
 use crate::DatabaseAlias;
 use crate::config::RoleGrant;
+use crate::endpoint::Tls;
 use crate::keychain::AdminLogin;
 use crate::ledger::{self, LedgerError};
 use crate::policy;
 use crate::proxy::Proxy;
 use crate::runlog::name_label;
+use crate::ui::{self, StyleMode};
 
 pub mod direct;
 
@@ -505,6 +507,11 @@ impl Drop for Lease {
 }
 
 impl LiveLease {
+    /// Whether this run reaches its database without TLS, so a retried cleanup must too.
+    fn allows_plaintext(&self) -> bool {
+        matches!(self.admin.endpoint().tls(), Tls::Plaintext)
+    }
+
     /// Returns whether the login still existed for this teardown to drop.
     async fn end(self) -> Result<bool, SourceError> {
         if let Some(proxy) = self.proxy {
@@ -644,10 +651,11 @@ async fn end_at_max_ttl(live: &Mutex<Option<LiveLease>>, max_ttl: Duration) {
     let mut live = live.lock().await;
     let Some(lease) = live.take() else { return };
     let alias = lease.alias.clone();
+    let allow_plaintext = lease.allows_plaintext();
     let ended = lease.end().await;
     let _ = writeln!(io::stderr(), "{}", max_ttl_notice(&alias, max_ttl));
     if let Err(err) = ended {
-        let _ = writeln!(io::stderr(), "dbvalet: {err}");
+        let _ = write!(io::stderr(), "{}", end_failure(&err, allow_plaintext));
     }
 }
 
@@ -656,6 +664,7 @@ async fn end_already_gone(live: &Mutex<Option<LiveLease>>) {
     let mut live = live.lock().await;
     let Some(lease) = live.take() else { return };
     let user = lease.user.clone();
+    let allow_plaintext = lease.allows_plaintext();
     let ended = lease.end().await;
     let _ = writeln!(
         io::stderr(),
@@ -663,8 +672,17 @@ async fn end_already_gone(live: &Mutex<Option<LiveLease>>) {
          command's database access, and the command keeps running"
     );
     if let Err(err) = ended {
-        let _ = writeln!(io::stderr(), "dbvalet: {err}");
+        let _ = write!(io::stderr(), "{}", end_failure(&err, allow_plaintext));
     }
+}
+
+/// A teardown's error and the command that retries it. The run's own release later finds the
+/// lease ended and says nothing, so this is the only place the user learns how to recover.
+fn end_failure(err: &SourceError, allow_plaintext: bool) -> String {
+    format!(
+        "dbvalet: {err}\n{}",
+        ui::format_drop_recovery(allow_plaintext, StyleMode::Plain)
+    )
 }
 
 fn max_ttl_notice(alias: &DatabaseAlias, max_ttl: Duration) -> String {
@@ -679,6 +697,25 @@ fn max_ttl_notice(alias: &DatabaseAlias, max_ttl: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_teardown_before_release_prints_its_error_then_the_matching_gc_command() {
+        let err = || SourceError::DropLogin {
+            login: "dbvalet_aaaaaaaaaaaaaaaa".to_owned(),
+            reason: "role owns database e2e".to_owned(),
+        };
+
+        assert_eq!(
+            end_failure(&err(), false),
+            "dbvalet: couldn't drop the temporary login `dbvalet_aaaaaaaaaaaaaaaa`: role owns \
+             database e2e. It stops accepting new connections within 15 minutes\n\
+             dbvalet: run `dbvalet gc` to retry the cleanup\n"
+        );
+        assert!(
+            end_failure(&err(), true)
+                .ends_with("\ndbvalet: run `dbvalet gc --allow-plaintext` to retry the cleanup\n")
+        );
+    }
 
     #[test]
     fn an_upstream_login_debug_output_hides_the_password() {
