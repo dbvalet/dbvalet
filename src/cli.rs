@@ -28,11 +28,28 @@ use crate::ui::{self, ColorChoice, GcDatabaseOutcome, InitConfigOutcome, Spinner
 
 const INITIAL_STDIN_CAPACITY: usize = 256;
 
+/// The top help: the two commands to start with, then every command once.
+const HELP_TEMPLATE: &str = "\
+{before-help}{about-with-newline}
+\x1b[1m\x1b[4mQuick start:\x1b[0m
+  1. \x1b[1mdbvalet setup\x1b[0m
+  2. \x1b[1mdbvalet run -- claude\x1b[0m
+
+{usage-heading}\n  {usage}
+
+{all-args}{after-help}";
+
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, help_template = HELP_TEMPLATE, arg_required_else_help = true)]
 pub struct Cli {
-    /// When to use color and terminal styling.
-    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    /// Color and styling: auto, always or never.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = ColorChoice::Auto,
+        hide_possible_values = true
+    )]
     pub color: ColorChoice,
     #[command(subcommand)]
     command: Command,
@@ -43,8 +60,10 @@ enum Command {
     /// Store a database's admin connection string in the OS keychain.
     ///
     /// Reads it from a hidden prompt, or from stdin when stdin isn't a terminal.
+    #[command(display_order = 7)]
     Login { alias: DatabaseAlias },
     /// Check that dbvalet can use a database's stored admin login.
+    #[command(display_order = 5)]
     Doctor {
         alias: DatabaseAlias,
         /// Connect without TLS. Allowed only for a database on localhost.
@@ -54,10 +73,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Prepare a database for read-only runs: create dbvalet_reader and let it read the tables.
+    /// Create dbvalet_reader and let it read a database's tables.
     ///
     /// Safe to run again, for example with another schema. Creates dbvalet.toml when there's
     /// none, and otherwise prints the entry to add to it.
+    #[command(display_order = 8)]
     Init {
         alias: DatabaseAlias,
         /// A schema whose tables dbvalet_reader may read. Repeat it for more than one.
@@ -67,7 +87,10 @@ enum Command {
         #[arg(long)]
         allow_plaintext: bool,
     },
-    /// Run a command with a temporary login behind a local proxy, dropped when it exits.
+    /// Run a command with a temporary login, dropped when it exits.
+    ///
+    /// The command connects through a local proxy and never sees the login's password.
+    #[command(display_order = 2)]
     Run {
         /// The database from dbvalet.toml. When the file lists more than one, dbvalet asks on a
         /// terminal and needs this flag otherwise.
@@ -95,6 +118,7 @@ enum Command {
     /// (such as `ALTER ROLE ... PASSWORD '[REDACTED]'`) is lexical and best-effort; use
     /// `dbvalet run --no-sql-log` when query text must stay off disk.
     /// Statements over the 64 KiB capture limit are recorded as a truncation marker.
+    #[command(display_order = 4)]
     Log {
         /// The run ID to print. Omit to list recent runs.
         run_id: Option<String>,
@@ -105,21 +129,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the runs still going and the orphaned logins waiting for `dbvalet gc`.
+    /// Show live runs and the orphaned logins waiting for `dbvalet gc`.
+    #[command(display_order = 3)]
     Status {
         /// Output as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Print a shell completion script to stdout.
+    #[command(display_order = 9)]
     Completions {
         #[arg(value_parser = CompletionShellParser)]
         shell: CompletionShell,
     },
-    /// Walk through login, init and doctor for a database, with questions on the terminal.
+    /// Store a database's admin login, grant read access, and check it.
     ///
-    /// Safe to run again: it offers to reuse the stored login and leaves an entry already in
-    /// dbvalet.toml as it is.
+    /// Walks through login, init and doctor with questions on the terminal. Safe to run again:
+    /// it offers to reuse the stored login and leaves an entry already in dbvalet.toml as it is.
+    #[command(display_order = 1)]
     Setup {
         /// The database's alias. Asked for when omitted.
         alias: Option<DatabaseAlias>,
@@ -130,6 +157,7 @@ enum Command {
     /// Drop the temporary logins that killed runs left behind.
     ///
     /// Sweeps every database in this machine's ledger and in dbvalet.toml.
+    #[command(display_order = 6)]
     Gc {
         /// Connect without TLS. Allowed only for a database on localhost.
         #[arg(long)]
@@ -472,23 +500,12 @@ fn show_log(
             Some(run) => write_stdout(&mut stdout, ui::format_json(&run)?.as_bytes())?,
             None => write_stdout(&mut stdout, b"null\n")?,
         },
-        (_, true, false) => match runlog::copy_newest_to(&mut stdout) {
-            Ok(true) => {}
-            Ok(false) => write_stdout(&mut stdout, b"No runs logged yet.\n")?,
-            Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(err) => return Err(err.into()),
-        },
         (Some(run_id), false, true) => {
             write_stdout(
                 &mut stdout,
                 ui::format_json(&runlog::read(&run_id)?)?.as_bytes(),
             )?;
         }
-        (Some(run_id), false, false) => match runlog::copy_to(&run_id, &mut stdout) {
-            Ok(()) => {}
-            Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(err) => return Err(err.into()),
-        },
         (None, false, true) => {
             write_stdout(
                 &mut stdout,
@@ -519,8 +536,35 @@ fn show_log(
                 write_stdout(&mut stdout, format!("{summary}\n").as_bytes())?;
             }
         }
+        (run_id, last, false) => {
+            let run_id = run_id.filter(|_| !last);
+            let copied = if stdout.is_terminal() && stdout_mode.is_styled() {
+                let mut styler = ui::RunLogStyler::new(&mut stdout);
+                copy_run_log(run_id, &mut styler).and_then(|found| {
+                    styler.finish().map_err(RunLogError::WriteOutput)?;
+                    Ok(found)
+                })
+            } else {
+                copy_run_log(run_id, &mut stdout)
+            };
+            match copied {
+                Ok(true) => {}
+                Ok(false) => write_stdout(&mut stdout, b"No runs logged yet.\n")?,
+                Err(RunLogError::WriteOutput(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Copies the run `run_id`'s log, or the newest with none, to `writer`. False when no run is
+/// logged yet.
+fn copy_run_log(run_id: Option<String>, writer: &mut impl Write) -> Result<bool, RunLogError> {
+    match run_id {
+        Some(run_id) => runlog::copy_to(&run_id, writer).map(|()| true),
+        None => runlog::copy_newest_to(writer),
+    }
 }
 
 /// Shows each ledger entry's state. Fails when an entry couldn't be read.
@@ -533,7 +577,10 @@ fn show_status(
     let rendered = if json {
         ui::format_json(&entries)?
     } else {
-        ui::format_status(&entries, SystemTime::now(), stdout_mode)
+        let columns = console::Term::stdout()
+            .size_checked()
+            .map(|(_, columns)| usize::from(columns));
+        ui::format_status(&entries, SystemTime::now(), columns, stdout_mode)
     };
     write_stdout(&mut io::stdout().lock(), rendered.as_bytes())?;
     let mut all_read = true;

@@ -512,9 +512,25 @@ fn run_in_pty(
     envs: &[(&str, &str)],
     cwd: Option<&std::path::Path>,
 ) -> (std::process::ExitStatus, String) {
+    run_in_pty_sized(args, envs, cwd, None)
+}
+
+/// Like [`run_in_pty`], on a terminal `columns` wide when given.
+fn run_in_pty_sized(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: Option<&std::path::Path>,
+    columns: Option<u16>,
+) -> (std::process::ExitStatus, String) {
     use std::io::Read;
 
-    let pty = nix::pty::openpty(None, None).unwrap();
+    let size = columns.map(|ws_col| nix::pty::Winsize {
+        ws_row: 24,
+        ws_col,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    });
+    let pty = nix::pty::openpty(size.as_ref(), None).unwrap();
     let slave_stdout = pty.slave.try_clone().unwrap();
     let slave_stderr = pty.slave.try_clone().unwrap();
 
@@ -1265,4 +1281,303 @@ fn status_lists_an_orphan_without_a_run_log_and_points_at_gc() {
          orphaned  app  dbvalet_dddddddddddddddd\n\
          hint: 1 orphaned login waits for `dbvalet gc`\n"
     );
+}
+
+#[test]
+fn the_top_help_starts_with_a_quick_start_and_fits_80_columns() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .arg("--help")
+        .output()
+        .unwrap();
+
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(!help.contains('\x1b'), "{help:?}");
+    assert!(
+        !help.contains('▄'),
+        "the key is only drawn when styled: {help}"
+    );
+    let (before_commands, commands) = help.split_once("Commands:\n").unwrap();
+    assert!(
+        before_commands.contains("Quick start:\n  1. dbvalet setup\n  2. dbvalet run -- claude\n"),
+        "{help}"
+    );
+    assert!(commands.starts_with("  setup "), "{help}");
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 80),
+        "{help}"
+    );
+}
+
+#[test]
+fn bare_dbvalet_prints_the_help_to_stderr_and_exits_two() {
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("Quick start:"), "{stderr}");
+    assert!(!stderr.contains('▄'), "{stderr}");
+}
+
+#[test]
+fn on_a_terminal_the_help_draws_the_miniature_key_unless_color_is_never() {
+    let (styled_status, styled) = run_in_pty(&["--help"], &[], None);
+    let (_, never) = run_in_pty(&["--color=never", "--help"], &[], None);
+
+    assert!(styled_status.success(), "{styled:?}");
+    assert!(styled.contains("▄▀▀▄▄▄▄▄▄▄▄"), "{styled:?}");
+    assert!(!never.contains("▄▀▀▄"), "{never:?}");
+}
+
+#[test]
+fn on_a_terminal_one_runs_log_is_coloured_and_keeps_its_text() {
+    let state = state_with_two_runs("cli-test-log-pty-one");
+    let state = state.to_str().unwrap();
+
+    let (status, shown) = run_in_pty(
+        &["log", "cccccccccccccccc"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+    );
+    let (_, never) = run_in_pty(
+        &["--color=never", "log", "cccccccccccccccc"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+    );
+
+    assert!(status.success(), "{shown:?}");
+    assert!(has_colour_codes(&shown), "{shown:?}");
+    assert!(!never.contains('\x1b'), "{never:?}");
+    assert_eq!(console::strip_ansi_codes(&shown), never);
+    assert!(never.contains("run_id: cccccccccccccccc\r\n"), "{never:?}");
+    assert!(
+        never.ends_with("2026-12-03T09:00:02Z [P] select $1\r\n"),
+        "{never:?}"
+    );
+}
+
+#[test]
+fn on_a_32_column_terminal_the_color_option_wraps_to_fit() {
+    let (status, shown) = run_in_pty_sized(&["--help"], &[], None, Some(32));
+    assert!(status.success());
+    let shown = console::strip_ansi_codes(&shown);
+    assert!(shown.contains("--color <COLOR>"));
+    assert!(shown.contains("[default: auto]"));
+    assert!(
+        shown
+            .lines()
+            .all(|line| console::measure_text_width(line) <= 32),
+        "{shown}"
+    );
+}
+
+#[test]
+fn on_a_44_column_terminal_the_help_wraps_to_fit() {
+    let (status, shown) = run_in_pty_sized(&["--help"], &[], None, Some(44));
+
+    assert!(status.success(), "{shown:?}");
+    let shown = console::strip_ansi_codes(&shown);
+    assert!(
+        shown.contains(
+            "  setup        Store a database's admin\r\n               \
+             login, grant read access, and\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .lines()
+            .all(|line| line.trim_end_matches('\r').chars().count() <= 44),
+        "{shown}"
+    );
+}
+
+#[test]
+fn on_a_44_column_terminal_the_run_list_keeps_each_run_id_and_role() {
+    let state = state_with_two_runs("cli-test-log-narrow");
+    let state = state.to_str().unwrap();
+
+    let (status, shown) = run_in_pty_sized(
+        &["--color=never", "log"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+        Some(44),
+    );
+
+    assert!(status.success(), "{shown:?}");
+    assert!(
+        shown.starts_with(
+            "RUN ID            ROLE    COMMAND\r\n\
+             cccccccccccccccc  writer  psql -c 'select 1'\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .lines()
+            .all(|line| line.trim_end_matches('\r').chars().count() <= 44),
+        "{shown}"
+    );
+}
+
+#[test]
+fn on_a_32_column_terminal_every_command_help_fits_and_run_keeps_double_dash_with_the_command() {
+    let commands = [
+        "run",
+        "log",
+        "status",
+        "doctor",
+        "gc",
+        "setup",
+        "login",
+        "init",
+        "completions",
+    ];
+
+    for command in commands {
+        let (status, shown) = run_in_pty_sized(&[command, "--help"], &[], None, Some(32));
+        assert!(status.success(), "{command}: {shown:?}");
+        let shown = console::strip_ansi_codes(&shown);
+        assert!(
+            shown
+                .lines()
+                .all(|line| console::measure_text_width(line.trim_end_matches('\r')) <= 32),
+            "{command}: {shown}"
+        );
+    }
+    let (_, run_help) = run_in_pty_sized(&["run", "--help"], &[], None, Some(32));
+    assert!(
+        console::strip_ansi_codes(&run_help)
+            .contains("Usage: dbvalet run [OPTIONS]\r\n       -- <COMMAND>...\r\n"),
+        "{run_help:?}"
+    );
+}
+
+#[test]
+fn a_terminal_reporting_no_width_wraps_the_usage_to_columns_like_the_rest_of_the_help() {
+    let (status, shown) = run_in_pty_sized(
+        &["--color=never", "run", "--help"],
+        &[("COLUMNS", "32")],
+        None,
+        Some(0),
+    );
+
+    assert!(status.success(), "{shown:?}");
+    assert!(
+        shown.contains("Usage: dbvalet run [OPTIONS]\r\n       -- <COMMAND>...\r\n"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn piped_help_keeps_usage_on_one_line_even_when_stderr_is_narrow() {
+    let size = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 32,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&size), None).unwrap();
+    let output = Command::new(DBVALET)
+        .env(TEST_KEYCHAIN_VAR, "1")
+        .env_remove("COLUMNS")
+        .stderr(Stdio::from(pty.slave))
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(
+        help.contains("Usage: dbvalet run [OPTIONS] -- <COMMAND>...\n"),
+        "{help}"
+    );
+}
+
+#[test]
+fn a_narrow_terminal_keeps_the_supplied_database_option_in_parse_errors() {
+    let (status, shown) = run_in_pty_sized(
+        &["--color=never", "run", "--db", "app"],
+        &[],
+        None,
+        Some(32),
+    );
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        shown.contains("Usage: dbvalet run --db <DB> -- <COMMAND>..."),
+        "{shown}"
+    );
+}
+
+#[test]
+fn on_a_32_column_terminal_status_and_the_run_list_stack_each_entry_to_fit() {
+    let state = state_with_two_runs("cli-test-narrow-stack");
+    std::fs::write(
+        ledger_dir(&state).join("baseline.dbvalet_rmkbybgm3i4tlpln"),
+        "read-only\n",
+    )
+    .unwrap();
+    let state = state.to_str().unwrap();
+
+    let (status_ok, status) = run_in_pty_sized(
+        &["--color=never", "status"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+        Some(32),
+    );
+    let (log_ok, log) = run_in_pty_sized(
+        &["--color=never", "log"],
+        &[("XDG_STATE_HOME", state)],
+        None,
+        Some(32),
+    );
+
+    assert!(status_ok.success(), "{status:?}");
+    assert_eq!(
+        status,
+        "dbvalet_rmkbybgm3i4tlpln\r\n  \
+         orphaned · reader · baseline\r\n\
+         hint: 1 orphaned login\r\n      \
+         run `dbvalet gc`\r\n"
+    );
+    assert!(log_ok.success(), "{log:?}");
+    assert_eq!(
+        log,
+        "cccccccccccccccc · app\r\n  \
+         writer · psql -c 'select 1'\r\n\
+         rmkbybgm3i4tlpln · baseline\r\n  \
+         reader · psql -AtX -c 'SELECT…\r\n"
+    );
+}
+
+#[test]
+fn on_a_32_column_terminal_a_stacked_run_list_escapes_controls_in_the_command() {
+    let state = state_home("cli-test-narrow-controls");
+    let runs = state.join("dbvalet").join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("20261203T090000.000000000Z-dddddddddddddddd.log"),
+        "run_id: dddddddddddddddd\n\
+         started_at: 2026-12-03T09:00:00Z\n\
+         database: app\n\
+         role: reader\n\
+         command: a\x1b[2Jb\n",
+    )
+    .unwrap();
+
+    let (status, shown) = run_in_pty_sized(
+        &["--color=never", "log"],
+        &[("XDG_STATE_HOME", state.to_str().unwrap())],
+        None,
+        Some(32),
+    );
+
+    assert!(status.success(), "{shown:?}");
+    assert!(!shown.contains('\x1b'), "{shown:?}");
+    assert!(shown.starts_with("dddddddddddddddd · app\r\n"), "{shown:?}");
 }

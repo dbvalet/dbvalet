@@ -1,9 +1,12 @@
-//! Restrained emerald & slate terminal styling, plain non-TTY fallbacks, and JSON reports.
+//! The key-counter terminal styling (brass keys and roles, bold names, muted metadata, green
+//! confirmed outcomes, red errors), plain non-TTY fallbacks, and JSON reports.
 
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
 use anstyle::{AnsiColor, Color, Effects, Style};
@@ -29,6 +32,11 @@ const CORAL_BOLD: Style = Style::new()
     .fg_color(Some(Color::Ansi(AnsiColor::Red)))
     .effects(Effects::BOLD);
 const AMBER: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+const AMBER_BOLD: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::Yellow)))
+    .effects(Effects::BOLD);
+/// The cut copy: keys and roles. The theme's own yellow, so it follows the terminal's palette.
+const BRASS: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
 const MUTED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack)));
 const BOLD: Style = Style::new().effects(Effects::BOLD);
 
@@ -41,6 +49,21 @@ const NAME_COLUMN_WIDTH: usize = 12;
 /// The least a table's last column keeps when the terminal is too narrow for every column.
 const MIN_LAST_COLUMN_WIDTH: usize = 12;
 const COLUMN_GAP: &str = "  ";
+/// The narrowest stderr on which `dbvalet setup` draws its key header.
+const SETUP_HEADER_MIN_COLUMNS: usize = 40;
+/// `dbvalet setup`'s header key, three rows of block pixels.
+const SETUP_KEY: [&str; 3] = [" ▄████▄", "██    █████████████▌", " ▀████▀    ▀▀  ▀██"];
+/// The width of [`SETUP_KEY`]'s widest row.
+const SETUP_KEY_COLUMNS: usize = 20;
+/// Between [`SETUP_KEY`] and the text beside it.
+const SETUP_KEY_GAP: &str = "   ";
+/// `dbvalet setup`'s prompt for the admin connection string, on one line when it fits.
+const CONNECTION_STRING_PROMPT: &str = "Admin connection string (hidden, saved in the OS keychain)";
+const NARROW_CONNECTION_STRING_PROMPT: &str = "Admin connection string\nHidden. Saved to keychain.";
+/// The prompt's symbol and the gap after it, before its text.
+const PROMPT_SYMBOL_COLUMNS: usize = 3;
+/// The help's miniature key, two rows of half blocks.
+const MINI_KEY: [&str; 2] = ["▄▀▀▄▄▄▄▄▄▄▄", "▀▄▄▀  ▀▀ ▀▀"];
 
 /// When to emit ANSI color and box-drawing styling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -197,6 +220,147 @@ pub fn format_duration(duration: Duration) -> String {
     format!("{hours}h {mins:02}m")
 }
 
+/// How clap's help and errors are shown: styled only when both streams are, since clap
+/// decides once for whichever stream it writes to.
+pub fn help_mode(choice: ColorChoice) -> StyleMode {
+    if StyleMode::for_stdout(choice).is_styled() && StyleMode::for_stderr(choice).is_styled() {
+        StyleMode::Styled
+    } else {
+        StyleMode::Plain
+    }
+}
+
+/// The top help's heading on a styled terminal: a miniature brass key beside the name.
+pub fn format_help_header(mode: StyleMode) -> Option<String> {
+    mode.is_styled().then(|| {
+        let [top, bottom] = MINI_KEY;
+        format!("{BRASS}{top}{BRASS:#}  {BOLD}dbvalet{BOLD:#}\n{BRASS}{bottom}{BRASS:#}")
+    })
+}
+
+/// Wraps only the usage line of a help request shown on stdout. Overriding usage on
+/// the command itself would also replace clap's argument-specific parse diagnostics.
+pub fn wrapped_terminal_help(err: &clap::Error, mode: StyleMode) -> Option<String> {
+    if err.kind() != clap::error::ErrorKind::DisplayHelp || !io::stdout().is_terminal() {
+        return None;
+    }
+    // The width clap wraps the rest of the help to: the terminal's, else `COLUMNS`.
+    let columns = console::Term::stdout()
+        .size_checked()
+        .map(|(_, columns)| usize::from(columns))
+        .or_else(|| std::env::var("COLUMNS").ok()?.parse().ok())?;
+    let help = match mode {
+        StyleMode::Plain => err.to_string(),
+        StyleMode::Styled => err.render().ansi().to_string(),
+    };
+    let line = help
+        .lines()
+        .find(|line| console::strip_ansi_codes(line).starts_with("Usage: "))?;
+    let wrapped = wrap_usage(line, columns)?;
+    Some(help.replacen(line, &wrapped, 1))
+}
+
+/// Where clap continues a usage on its next line: under the text after `Usage: `.
+const USAGE_INDENT: &str = "       ";
+
+/// How clap's styles end: an ANSI reset.
+const SGR_RESET: &str = "\x1b[0m";
+
+/// Keep `--` with the command it introduces and preserve clap's styled heading.
+fn wrap_usage(rendered: &str, columns: usize) -> Option<String> {
+    if console::measure_text_width(rendered) <= columns {
+        return None;
+    }
+    let (heading, usage) = rendered.split_once(' ')?;
+    let mut words: Vec<String> = Vec::new();
+    for word in usage.split(' ') {
+        match words.last_mut() {
+            Some(last) if console::strip_ansi_codes(last) == "--" => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => words.push(word.to_owned()),
+        }
+    }
+    let mut wrapped = String::new();
+    let mut line_width = USAGE_INDENT.len();
+    // The style codes still on at this point, so a break can close and reopen them.
+    let mut open_style = String::new();
+    for word in words {
+        let word_width = console::measure_text_width(&word);
+        if line_width + 1 + word_width > columns && !wrapped.is_empty() {
+            if !open_style.is_empty() {
+                wrapped.push_str(SGR_RESET);
+            }
+            wrapped.push('\n');
+            wrapped.push_str(USAGE_INDENT);
+            wrapped.push_str(&open_style);
+            line_width = USAGE_INDENT.len();
+        } else if !wrapped.is_empty() {
+            wrapped.push(' ');
+            line_width += 1;
+        }
+        wrapped.push_str(&word);
+        line_width += word_width;
+        for (start, _) in word.match_indices("\x1b[") {
+            let Some(end) = word[start..].find('m') else {
+                continue;
+            };
+            match &word[start..=start + end] {
+                SGR_RESET => open_style.clear(),
+                code => open_style.push_str(code),
+            }
+        }
+    }
+    Some(format!("{heading} {wrapped}"))
+}
+
+/// `dbvalet setup`'s header: the brass key with the command and alias beside it. `None` on a
+/// plain stderr, or one too narrow for it, where setup shows a one-line title instead.
+pub fn format_setup_header(
+    alias: Option<&DatabaseAlias>,
+    columns: usize,
+    mode: StyleMode,
+) -> Option<String> {
+    if !mode.is_styled() || columns < SETUP_HEADER_MIN_COLUMNS {
+        return None;
+    }
+    let beside = [
+        String::new(),
+        format!("{BOLD}dbvalet setup{BOLD:#}"),
+        alias
+            .map(|alias| format!("{MUTED}database{MUTED:#} {BOLD}{alias}{BOLD:#}"))
+            .unwrap_or_default(),
+    ];
+    // A row the terminal wraps would break the key apart.
+    let widest_text = beside.iter().map(|text| console::measure_text_width(text));
+    if SETUP_KEY_COLUMNS + SETUP_KEY_GAP.len() + widest_text.max().unwrap_or(0) > columns {
+        return None;
+    }
+    let mut out = String::new();
+    for (row, text) in SETUP_KEY.iter().zip(beside) {
+        let _ = write!(out, "{BRASS}{row}{BRASS:#}");
+        if !text.is_empty() {
+            let pad = SETUP_KEY_COLUMNS - console::measure_text_width(row);
+            let _ = write!(out, "{:pad$}{SETUP_KEY_GAP}{text}", "");
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    Some(out)
+}
+
+/// `dbvalet setup`'s prompt for the admin connection string on a stderr `columns` wide: its
+/// guidance moves to a line of its own when the whole prompt wouldn't fit on one.
+pub fn format_connection_string_prompt(columns: usize) -> &'static str {
+    // A full last column leaves the cursor waiting to wrap, which throws off the redraw.
+    if PROMPT_SYMBOL_COLUMNS + CONNECTION_STRING_PROMPT.len() < columns {
+        CONNECTION_STRING_PROMPT
+    } else {
+        NARROW_CONNECTION_STRING_PROMPT
+    }
+}
+
 /// Prompt prefix for `dbvalet login <alias>`.
 pub fn format_login_prompt(alias: &DatabaseAlias, mode: StyleMode) -> String {
     match mode {
@@ -245,15 +409,15 @@ pub fn format_doctor(
             let _ = writeln!(
                 out,
                 "{MUTED}│{MUTED:#}  {EMERALD_BOLD}✓{EMERALD_BOLD:#}  {}",
-                check.message
+                short_success(&check.headline)
             );
         } else {
-            let (headline, hint) = split_failure_hint(&check.message);
+            let headline = &check.headline;
             let _ = writeln!(
                 out,
                 "{MUTED}│{MUTED:#}  {CORAL_BOLD}✗{CORAL_BOLD:#}  {CORAL}{headline}{CORAL:#}"
             );
-            if let Some(hint) = hint {
+            if let Some(hint) = &check.hint {
                 let _ = writeln!(out, "{MUTED}│{MUTED:#}     {MUTED}hint:{MUTED:#} {hint}");
             }
         }
@@ -279,12 +443,18 @@ pub fn format_doctor(
     out
 }
 
-/// Splits `<failure>: <remediation>` when a failed doctor check carries fix advice after `: `.
-fn split_failure_hint(message: &str) -> (&str, Option<&str>) {
-    match message.split_once(": ") {
-        Some((head, tail)) if !tail.is_empty() => (head, Some(tail)),
-        _ => (message, None),
-    }
+/// A passed doctor check without the explanation after its verdict, for the styled report.
+/// The plain and JSON reports keep the whole message.
+fn short_success(message: &str) -> &str {
+    const EXPLANATIONS: [&str; 3] = [", as a superuser", ", through ", ", because "];
+    let message = message.strip_suffix(" is 15 or later").unwrap_or(message);
+    // Only text after the last quoted name is dbvalet's own, so a name is never cut.
+    let own_text_from = message.rfind('`').map_or(0, |at| at + 1);
+    EXPLANATIONS
+        .iter()
+        .filter_map(|explanation| message[own_text_from..].find(explanation))
+        .min()
+        .map_or(message, |at| &message[..own_text_from + at])
 }
 
 #[derive(Serialize)]
@@ -300,7 +470,7 @@ struct DoctorJsonReport<'a> {
 #[derive(Serialize)]
 struct DoctorJsonCheck<'a> {
     passed: bool,
-    message: &'a str,
+    message: std::borrow::Cow<'a, str>,
 }
 
 /// Serializes `dbvalet doctor`'s report as pretty JSON.
@@ -318,7 +488,7 @@ pub fn format_doctor_json(
             .iter()
             .map(|check| DoctorJsonCheck {
                 passed: check.passed,
-                message: &check.message,
+                message: check.message(),
             })
             .collect(),
         error,
@@ -610,62 +780,137 @@ pub struct RunFrame<'a> {
     pub max_ttl: Duration,
 }
 
-/// Formats `dbvalet run`'s one-line start frame for stderr.
-pub fn format_run_start(frame: &RunFrame<'_>, mode: StyleMode) -> String {
-    let RunFrame {
-        alias,
-        role,
-        read_only,
-        port,
-        ttl,
-        max_ttl,
-    } = frame;
-    let access = if *read_only {
-        "read-only"
+/// Formats `dbvalet run`'s start frame for a stderr `columns` wide. The proxy address and the
+/// rolling expiry join it only when they fit on one line; `dbvalet status` shows them too.
+/// A read-only role is called `read-only default`: it turns on `default_transaction_read_only`,
+/// which a session can turn off, so only the role's grants are a limit.
+pub fn format_run_start(frame: &RunFrame<'_>, columns: usize, mode: StyleMode) -> String {
+    let access = if frame.read_only {
+        Cell::new("read-only default".to_owned(), Style::new())
     } else {
-        "read-write"
+        Cell::new("read-write".to_owned(), AMBER_BOLD)
     };
-    let role = crate::runlog::role_label(role);
-    let ttl = format_ttl(*ttl);
-    let max_ttl = format_ttl(*max_ttl);
+    let mut parts = vec![
+        Cell::new(frame.alias.to_string(), BOLD),
+        Cell::new(runlog::role_label(frame.role), BRASS),
+        access,
+        Cell::new(format!("{} max", format_ttl(frame.max_ttl)), MUTED),
+    ];
+    let detail = [
+        Cell::new(format!("proxy 127.0.0.1:{}", frame.port), MUTED),
+        Cell::new(format!("ttl {} rolling", format_ttl(frame.ttl)), MUTED),
+    ];
+    if frame_width(parts.iter().chain(&detail)) <= columns {
+        parts.extend(detail);
+    }
+    frame_lines('╭', &parts, columns, mode)
+}
+
+/// Formats `dbvalet run`'s receipt for a stderr `columns` wide, printed once the login is
+/// dropped: the outcome, telling a failed command apart from the drop, then the command that
+/// opens the run's log. `queries` is `None` when the run kept no SQL log.
+pub fn format_run_receipt(
+    run_id: &str,
+    status: ExitStatus,
+    queries: Option<u64>,
+    elapsed: Duration,
+    columns: usize,
+    mode: StyleMode,
+) -> String {
+    let mut parts = vec![Cell::new("Login dropped".to_owned(), EMERALD_BOLD)];
+    if let Some(failure) = command_failure(status) {
+        parts.push(Cell::new(failure, CORAL_BOLD));
+    }
+    match queries {
+        Some(1) => parts.push(Cell::new("1 query".to_owned(), MUTED)),
+        Some(count) => parts.push(Cell::new(format!("{count} queries"), MUTED)),
+        None => {}
+    }
+    parts.push(Cell::new(format_duration(elapsed), MUTED));
+    let mut out = frame_lines('╰', &parts, columns, mode);
+    let _ = match mode {
+        StyleMode::Plain => writeln!(out, "{FRAME_INDENT}dbvalet log {run_id}"),
+        StyleMode::Styled => writeln!(out, "{FRAME_INDENT}{MUTED}dbvalet log {run_id}{MUTED:#}"),
+    };
+    out
+}
+
+/// How the child ended, when it didn't succeed: `command exited 7` or `command ended by SIGKILL`.
+fn command_failure(status: ExitStatus) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    Some(match (status.code(), status.signal()) {
+        (Some(code), _) => format!("command exited {code}"),
+        (None, Some(signal)) => match nix::sys::signal::Signal::try_from(signal) {
+            Ok(signal) => format!("command ended by {}", signal.as_str()),
+            Err(_) => format!("command ended by signal {signal}"),
+        },
+        (None, None) => "command failed".to_owned(),
+    })
+}
+
+/// What to do after a run couldn't drop its login. Its ledger entry stays, so gc can retry.
+pub fn format_drop_recovery(allow_plaintext: bool, mode: StyleMode) -> String {
+    let command = if allow_plaintext {
+        "dbvalet gc --allow-plaintext"
+    } else {
+        "dbvalet gc"
+    };
     match mode {
-        StyleMode::Plain => format!(
-            "╭ dbvalet  {alias} · {role} ({access}) · 127.0.0.1:{port} · ttl {ttl} (max {max_ttl})\n"
+        StyleMode::Plain => format!("dbvalet: run `{command}` to retry the cleanup\n"),
+        StyleMode::Styled => format!(
+            "{FRAME_INDENT}{MUTED}recover:{MUTED:#} run {BOLD}{command}{BOLD:#} \
+             {MUTED}to retry the cleanup{MUTED:#}\n"
         ),
-        StyleMode::Styled => {
-            let role_style = if *read_only { EMERALD } else { AMBER };
-            format!(
-                "{MUTED}╭{MUTED:#} {BOLD}dbvalet{BOLD:#}  {BOLD}{alias}{BOLD:#} {MUTED}·{MUTED:#} \
-                 {role_style}{role} ({access}){role_style:#} {MUTED}· 127.0.0.1:{port} · \
-                 ttl {ttl} (max {max_ttl}){MUTED:#}\n"
-            )
-        }
     }
 }
 
-/// Formats `dbvalet run`'s one-line receipt, printed once the login is dropped.
-/// `queries` is `None` when the run kept no SQL log.
-pub fn format_run_receipt(
-    login: &str,
-    queries: Option<u64>,
-    elapsed: Duration,
-    mode: StyleMode,
-) -> String {
-    let queries = match queries {
-        Some(1) => " · 1 query".to_owned(),
-        Some(count) => format!(" · {count} queries"),
-        None => String::new(),
-    };
-    let elapsed = format_duration(elapsed);
-    match mode {
-        StyleMode::Plain => {
-            format!("╰ dbvalet  dropped {login}{queries} · {elapsed}  (dbvalet log --last)\n")
-        }
-        StyleMode::Styled => format!(
-            "{MUTED}╰{MUTED:#} {BOLD}dbvalet{BOLD:#}  {EMERALD}dropped{EMERALD:#} {login}\
-             {MUTED}{queries} · {elapsed}  (dbvalet log --last){MUTED:#}\n"
-        ),
+/// Where a frame's text starts: `╭ dbvalet  `.
+const FRAME_PREFIX_COLUMNS: usize = 11;
+/// Under the frame's corner: where its continued lines and the receipt's log command start.
+const FRAME_INDENT: &str = "  ";
+const FRAME_SEPARATOR: &str = " · ";
+const FRAME_SEPARATOR_COLUMNS: usize = 3;
+
+/// How wide `parts` are as one frame line.
+fn frame_width<'a>(parts: impl Iterator<Item = &'a Cell>) -> usize {
+    let mut width = FRAME_PREFIX_COLUMNS - FRAME_SEPARATOR_COLUMNS;
+    for part in parts {
+        width += FRAME_SEPARATOR_COLUMNS + console::measure_text_width(&part.text);
     }
+    width
+}
+
+/// `dbvalet run`'s frame, `╭ dbvalet  a · b · c`, its parts joined by muted dots. A part that
+/// would run past `columns` starts a new line under the corner instead of a separator.
+fn frame_lines(corner: char, parts: &[Cell], columns: usize, mode: StyleMode) -> String {
+    let mut out = match mode {
+        StyleMode::Plain => format!("{corner} dbvalet  "),
+        StyleMode::Styled => format!("{MUTED}{corner}{MUTED:#} {BOLD}dbvalet{BOLD:#}  "),
+    };
+    let mut width = FRAME_PREFIX_COLUMNS;
+    for (index, part) in parts.iter().enumerate() {
+        let part_width = console::measure_text_width(&part.text);
+        if index > 0 && width + FRAME_SEPARATOR_COLUMNS + part_width > columns {
+            let _ = write!(out, "\n{FRAME_INDENT}");
+            width = FRAME_INDENT.len();
+        } else if index > 0 {
+            let _ = match mode {
+                StyleMode::Plain => write!(out, "{FRAME_SEPARATOR}"),
+                StyleMode::Styled => write!(out, "{MUTED}{FRAME_SEPARATOR}{MUTED:#}"),
+            };
+            width += FRAME_SEPARATOR_COLUMNS;
+        }
+        let style = part.style;
+        let _ = match mode {
+            StyleMode::Plain => write!(out, "{}", part.text),
+            StyleMode::Styled => write!(out, "{style}{}{style:#}", part.text),
+        };
+        width += part_width;
+    }
+    out.push('\n');
+    out
 }
 
 /// How long ago a run started, in its largest whole unit (`12s ago`, `4m ago`, `3h ago`,
@@ -687,6 +932,25 @@ pub fn format_age(started_at: &str, now: SystemTime) -> String {
     }
 }
 
+/// The run list's columns left out, first to last, on a terminal too narrow for them: queries,
+/// database, then age. The run ID, role and some of the command always stay.
+const RUN_TABLE_DROP_ORDER: [usize; 3] = [4, 2, 0];
+/// The status table's columns left out, first to last, on a terminal too narrow for them:
+/// proxy, PID, age, then database. The state, login and role always stay.
+const STATUS_TABLE_DROP_ORDER: [usize; 4] = [4, 5, 6, 1];
+/// Putting the database beside the run ID leaves room for the command under long names.
+const RUN_STACK: Stack = Stack {
+    key: 1,
+    beside: Some(2),
+    details: &[3, 5],
+};
+/// The status table on a terminal too narrow for it: the login, then state, role and database.
+const STATUS_STACK: Stack = Stack {
+    key: 2,
+    beside: None,
+    details: &[0, 3, 1],
+};
+
 /// Formats `dbvalet log`'s run list as an aligned table for a terminal `columns` wide, cutting
 /// each command short to keep its row on one line.
 pub fn format_run_table(
@@ -702,7 +966,7 @@ pub fn format_run_table(
                 Cell::new(format_age(&run.started_at, now), MUTED),
                 Cell::new(run.run_id.clone(), BOLD),
                 Cell::new(cut_to_name_width(&run.database), Style::new()),
-                Cell::new(cut_to_name_width(&run.role_shown()), BOLD),
+                Cell::new(cut_to_name_width(&run.role_shown()), BRASS),
                 Cell::new(
                     run.queries
                         .map(|count| count.to_string())
@@ -717,6 +981,8 @@ pub fn format_run_table(
         &["AGE", "RUN ID", "DB", "ROLE", "QUERIES", "COMMAND"],
         &rows,
         Some(columns),
+        &RUN_TABLE_DROP_ORDER,
+        &RUN_STACK,
         mode,
     )
 }
@@ -725,10 +991,122 @@ fn cut_to_name_width(text: &str) -> String {
     console::truncate_str(text, NAME_COLUMN_WIDTH, "…").into_owned()
 }
 
+/// The longest run log line styled whole. A longer one, which only a damaged log holds since
+/// statements are capped at 64 KiB, streams through unstyled so memory stays bounded.
+const MAX_STYLED_LOG_LINE_BYTES: usize = 128 * 1024;
+
+/// Styles one run's log for a terminal as `dbvalet log <run id>` streams it through: header
+/// names and statement times muted, statement kinds in brass. Every byte written reaches `out`.
+/// [`RunLogStyler::finish`] writes a last line that has no newline.
+pub struct RunLogStyler<W: Write> {
+    out: W,
+    line: Vec<u8>,
+    in_header: bool,
+    /// The current line outgrew [`MAX_STYLED_LOG_LINE_BYTES`] and streams through unstyled.
+    unstyled: bool,
+}
+
+impl<W: Write> RunLogStyler<W> {
+    pub fn new(out: W) -> Self {
+        Self {
+            out,
+            line: Vec::new(),
+            in_header: true,
+            unstyled: false,
+        }
+    }
+
+    /// Writes what is left of the last line and flushes.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.line.is_empty() {
+            self.write_line()?;
+        }
+        self.out.flush()
+    }
+
+    fn write_line(&mut self) -> io::Result<()> {
+        let styled = std::str::from_utf8(&self.line)
+            .ok()
+            .and_then(|line| style_log_line(line, &mut self.in_header));
+        match styled {
+            Some(styled) => self.out.write_all(styled.as_bytes())?,
+            None => self.out.write_all(&self.line)?,
+        }
+        self.line.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for RunLogStyler<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let taken = buf
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(buf.len(), |at| at + 1);
+        let chunk = &buf[..taken];
+        let ends_line = chunk.ends_with(b"\n");
+        if self.unstyled {
+            self.out.write_all(chunk)?;
+        } else {
+            self.line.extend_from_slice(chunk);
+            if ends_line {
+                self.write_line()?;
+            } else if self.line.len() > MAX_STYLED_LOG_LINE_BYTES {
+                self.out.write_all(&self.line)?;
+                self.line.clear();
+                self.unstyled = true;
+            }
+        }
+        if ends_line {
+            self.unstyled = false;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// One run log line, with or without its newline, styled; `None` leaves it as it is. A blank
+/// line ends the header.
+fn style_log_line(line: &str, in_header: &mut bool) -> Option<String> {
+    let (body, end) = line
+        .strip_suffix('\n')
+        .map_or((line, ""), |body| (body, "\n"));
+    if body.is_empty() {
+        *in_header = false;
+        return None;
+    }
+    let styled = if *in_header {
+        let (name, value) = body.split_once(": ")?;
+        format!("{MUTED}{name}:{MUTED:#} {value}")
+    } else {
+        let (at, rest) = body.split_once(' ')?;
+        let (kind, sql) = rest.split_at_checked(4)?;
+        if runlog::parse_started_at(at).is_none() || (kind != "[Q] " && kind != "[P] ") {
+            return None;
+        }
+        format!("{MUTED}{at}{MUTED:#} {BRASS}{kind}{BRASS:#}{sql}")
+    };
+    Some(styled + end)
+}
+
 /// Formats `dbvalet status`: one row per ledger entry, and a hint when any wait for `gc`.
-pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) -> String {
+/// `columns` is the terminal's width, or `None` for output that isn't shown on a terminal.
+pub fn format_status(
+    entries: &[StatusEntry],
+    now: SystemTime,
+    columns: Option<usize>,
+    mode: StyleMode,
+) -> String {
     if entries.is_empty() {
-        return "No active runs or orphaned logins.\n".to_owned();
+        let message = "No active runs or orphaned logins.";
+        return if columns.is_some_and(|width| message.len() > width) {
+            "No active or orphaned logins.\n".to_owned()
+        } else {
+            format!("{message}\n")
+        };
     }
     let rows: Vec<Vec<Cell>> = entries
         .iter()
@@ -739,9 +1117,9 @@ pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) 
                 EntryState::Unreadable => ("unreadable", CORAL),
             };
             let role_style = if entry.read_only == Some(false) {
-                AMBER
+                AMBER_BOLD
             } else {
-                BOLD
+                BRASS
             };
             let run = entry.run.as_ref();
             vec![
@@ -775,25 +1153,33 @@ pub fn format_status(entries: &[StatusEntry], now: SystemTime, mode: StyleMode) 
     let mut out = format_table(
         &["STATE", "DB", "LOGIN", "ROLE", "PROXY", "PID", "AGE"],
         &rows,
-        None,
+        columns,
+        &STATUS_TABLE_DROP_ORDER,
+        &STATUS_STACK,
         mode,
     );
     let orphans = entries
         .iter()
         .filter(|entry| entry.state == EntryState::Orphaned)
         .count();
-    let waiting = match orphans {
+    let (logins, verb) = match orphans {
         0 => return out,
-        1 => "1 orphaned login waits".to_owned(),
-        count => format!("{count} orphaned logins wait"),
+        1 => ("1 orphaned login".to_owned(), "waits"),
+        count => (format!("{count} orphaned logins"), "wait"),
     };
-    let _ = match mode {
-        StyleMode::Plain => writeln!(out, "hint: {waiting} for `dbvalet gc`"),
-        StyleMode::Styled => writeln!(
-            out,
-            "{AMBER}hint:{AMBER:#} {waiting} for {BOLD}dbvalet gc{BOLD:#}"
+    let (hint, command) = match mode {
+        StyleMode::Plain => ("hint:".to_owned(), "`dbvalet gc`".to_owned()),
+        StyleMode::Styled => (
+            format!("{AMBER}hint:{AMBER:#}"),
+            format!("{BOLD}dbvalet gc{BOLD:#}"),
         ),
     };
+    let line = format!("{hint} {logins} {verb} for {command}");
+    if columns.is_some_and(|width| console::measure_text_width(&line) > width) {
+        let _ = writeln!(out, "{hint} {logins}\n      run {command}");
+    } else {
+        let _ = writeln!(out, "{line}");
+    }
     out
 }
 
@@ -816,12 +1202,25 @@ impl Cell {
     }
 }
 
-/// Lines up `rows` under `headings`, each column as wide as its widest cell. With
-/// `max_width`, the last column is cut short with `…` so each row fits.
+/// How a table shows a row on a terminal too narrow for it: the `key` cell whole on one line,
+/// with the `beside` cell after it cut short to fit, then the `details` cells that aren't
+/// blank, indented on the next and cut short to fit.
+struct Stack {
+    key: usize,
+    beside: Option<usize>,
+    details: &'static [usize],
+}
+
+/// Lines up `rows` under `headings`, each column as wide as its widest cell. With `max_width`,
+/// the columns in `drop_order` are left out, first to last, until the table fits, and the last
+/// column is cut short with `…` so each row fits. When even that is too wide, each row is
+/// stacked as `stack` says, without headings.
 fn format_table(
     headings: &[&str],
     rows: &[Vec<Cell>],
     max_width: Option<usize>,
+    drop_order: &[usize],
+    stack: &Stack,
     mode: StyleMode,
 ) -> String {
     let heading_row: Vec<Cell> = headings
@@ -837,17 +1236,38 @@ fn format_table(
                 .unwrap_or(0)
         })
         .collect();
-    let last = headings.len() - 1;
-    let before_last: usize = widths[..last].iter().sum::<usize>() + COLUMN_GAP.len() * last;
+    let width_before_last = |shown: &[usize]| {
+        let (_, before) = shown.split_last().expect("a table keeps a column");
+        before.iter().map(|&column| widths[column]).sum::<usize>() + COLUMN_GAP.len() * before.len()
+    };
+    let mut shown: Vec<usize> = (0..headings.len()).collect();
+    let fits = |shown: &[usize], max: usize| {
+        let last = shown[shown.len() - 1];
+        width_before_last(shown) + widths[last].min(MIN_LAST_COLUMN_WIDTH) <= max
+    };
+    if let Some(max) = max_width {
+        for dropped in drop_order {
+            if fits(&shown, max) {
+                break;
+            }
+            shown.retain(|column| column != dropped);
+        }
+        if !fits(&shown, max) {
+            return format_stacked(rows, stack, max, mode);
+        }
+    }
+    let last = shown[shown.len() - 1];
     let last_width = max_width.map_or(usize::MAX, |max| {
-        max.saturating_sub(before_last).max(MIN_LAST_COLUMN_WIDTH)
+        max.saturating_sub(width_before_last(&shown))
+            .max(MIN_LAST_COLUMN_WIDTH)
     });
     let mut out = String::new();
     for row in std::iter::once(&heading_row).chain(rows) {
-        for (column, cell) in row.iter().enumerate() {
-            if column > 0 {
+        for (index, &column) in shown.iter().enumerate() {
+            if index > 0 {
                 out.push_str(COLUMN_GAP);
             }
+            let cell = &row[column];
             let text = if column == last {
                 console::truncate_str(&cell.text, last_width, "…")
             } else {
@@ -864,6 +1284,51 @@ fn format_table(
         }
         out.truncate(out.trim_end_matches(' ').len());
         out.push('\n');
+    }
+    out
+}
+
+fn format_stacked(rows: &[Vec<Cell>], stack: &Stack, max_width: usize, mode: StyleMode) -> String {
+    let styled = |cell: &Cell| match mode {
+        StyleMode::Plain => cell.text.clone(),
+        StyleMode::Styled => format!("{}{}{:#}", cell.style, cell.text, cell.style),
+    };
+    let separator = match mode {
+        StyleMode::Plain => FRAME_SEPARATOR.to_owned(),
+        StyleMode::Styled => format!("{MUTED}{FRAME_SEPARATOR}{MUTED:#}"),
+    };
+    let mut out = String::new();
+    for row in rows {
+        let key = &row[stack.key];
+        out.push_str(&styled(key));
+        if let Some(column) = stack.beside {
+            let beside = &row[column];
+            let width = console::measure_text_width(&beside.text);
+            let room = max_width
+                .saturating_sub(console::measure_text_width(&key.text) + FRAME_SEPARATOR_COLUMNS);
+            // Cut short rather than left out, unless not even one character fits before `…`.
+            if width > 0 && (width <= room || room >= 2) {
+                out.push_str(&separator);
+                out.push_str(&console::truncate_str(&styled(beside), room, "…"));
+            }
+        }
+        out.push('\n');
+        let details: Vec<String> = stack
+            .details
+            .iter()
+            .map(|&column| &row[column])
+            .filter(|cell| !cell.text.is_empty())
+            .map(styled)
+            .collect();
+        if !details.is_empty() {
+            let details = details.join(&separator);
+            let room = max_width.saturating_sub(FRAME_INDENT.len());
+            let _ = writeln!(
+                out,
+                "{FRAME_INDENT}{}",
+                console::truncate_str(&details, room, "…")
+            );
+        }
     }
     out
 }
@@ -987,11 +1452,13 @@ mod tests {
         let checks = vec![
             Check {
                 passed: true,
-                message: "the keychain holds an admin login for `app`".to_owned(),
+                hint: None,
+                headline: "the keychain holds an admin login for `app`".to_owned(),
             },
             Check {
                 passed: false,
-                message: "admin lacks CREATEROLE: grant CREATEROLE".to_owned(),
+                hint: None,
+                headline: "admin lacks CREATEROLE: grant CREATEROLE".to_owned(),
             },
         ];
 
@@ -1010,11 +1477,13 @@ mod tests {
         let checks = vec![
             Check {
                 passed: true,
-                message: "the keychain holds an admin login for `app`".to_owned(),
+                hint: None,
+                headline: "the keychain holds an admin login for `app`".to_owned(),
             },
             Check {
                 passed: false,
-                message: "admin lacks CREATEROLE: run ALTER ROLE app_admin CREATEROLE".to_owned(),
+                hint: Some("run ALTER ROLE app_admin CREATEROLE".to_owned()),
+                headline: "admin lacks CREATEROLE".to_owned(),
             },
         ];
 
@@ -1033,11 +1502,66 @@ mod tests {
     }
 
     #[test]
+    fn styled_doctor_success_lines_drop_their_explanation_and_plain_ones_keep_it() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let checks = vec![
+            Check {
+                passed: true,
+                hint: None,
+                headline: "`admin` can end other roles' sessions, as a superuser".to_owned(),
+            },
+            Check {
+                passed: true,
+                hint: None,
+                headline: "`admin` can end the sessions of logins it creates, because dbvalet \
+                          sets createrole_self_grant on PostgreSQL 16 and later"
+                    .to_owned(),
+            },
+            Check {
+                passed: true,
+                hint: None,
+                headline: "PostgreSQL 17.2 is 15 or later".to_owned(),
+            },
+            Check {
+                passed: true,
+                hint: None,
+                headline: "role `a, because b` (`dbvalet_reader`) has no dangerous attributes \
+                          or memberships"
+                    .to_owned(),
+            },
+        ];
+
+        let styled = format_doctor(&alias, &checks, Duration::ZERO, StyleMode::Styled);
+        let plain = format_doctor(&alias, &checks, Duration::ZERO, StyleMode::Plain);
+
+        let shown = console::strip_ansi_codes(&styled);
+        assert!(
+            shown.contains("✓  `admin` can end other roles' sessions\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("✓  `admin` can end the sessions of logins it creates\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("✓  PostgreSQL 17.2\n"), "{shown}");
+        assert!(
+            shown.contains(
+                "✓  role `a, because b` (`dbvalet_reader`) has no dangerous attributes or \
+                 memberships\n"
+            ),
+            "{shown}"
+        );
+        assert!(plain.contains("ok   `admin` can end other roles' sessions, as a superuser\n"));
+        assert!(plain.contains("ok   PostgreSQL 17.2 is 15 or later\n"));
+    }
+
+    #[test]
     fn doctor_json_output_is_valid_json_without_ansi_including_config_error() {
         let alias: DatabaseAlias = "app".parse().unwrap();
         let checks = vec![Check {
             passed: true,
-            message: "TLS verify-full using the OS trust store".to_owned(),
+            hint: None,
+            headline: "TLS verify-full using the OS trust store".to_owned(),
         }];
 
         let json = format_doctor_json(&alias, &checks, Duration::from_millis(99), None).unwrap();
@@ -1074,78 +1598,132 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_plain_run_start_frame_names_the_session_without_ansi() {
-        let alias: DatabaseAlias = "app".parse().unwrap();
-        let frame = RunFrame {
-            alias: &alias,
-            role: "reader",
-            read_only: true,
+    fn frame<'a>(alias: &'a DatabaseAlias, role: &'a str, read_only: bool) -> RunFrame<'a> {
+        RunFrame {
+            alias,
+            role,
+            read_only,
             port: 54321,
             ttl: Duration::from_secs(15 * 60),
             max_ttl: Duration::from_secs(8 * 60 * 60),
-        };
+        }
+    }
+
+    #[test]
+    fn on_an_80_column_terminal_the_start_frame_names_database_role_access_and_max_ttl() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
 
         assert_eq!(
-            format_run_start(&frame, StyleMode::Plain),
-            "╭ dbvalet  app · reader (read-only) · 127.0.0.1:54321 · ttl 15m (max 8h)\n"
+            format_run_start(&frame(&alias, "reader", true), 80, StyleMode::Plain),
+            "╭ dbvalet  app · reader · read-only default · 8h max\n"
         );
     }
 
     #[test]
-    fn the_styled_run_start_frame_marks_a_writer_in_amber() {
+    fn a_wide_terminal_adds_the_proxy_address_and_rolling_ttl_to_the_start_frame() {
         let alias: DatabaseAlias = "app".parse().unwrap();
-        let frame = RunFrame {
-            alias: &alias,
-            role: "writer",
-            read_only: false,
-            port: 54321,
-            ttl: Duration::from_secs(90),
-            max_ttl: Duration::from_secs(90),
-        };
 
-        let styled = format_run_start(&frame, StyleMode::Styled);
-        assert!(styled.contains(&format!("{AMBER}writer (read-write){AMBER:#}")));
-        assert!(styled.contains("ttl 90s (max 90s)"));
+        assert_eq!(
+            format_run_start(&frame(&alias, "reader", true), 120, StyleMode::Plain),
+            "╭ dbvalet  app · reader · read-only default · 8h max · proxy 127.0.0.1:54321 · \
+             ttl 15m rolling\n"
+        );
+    }
+
+    #[test]
+    fn the_proxy_joins_the_start_frame_only_from_the_width_that_fits_it() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        // The full line is 94 columns wide.
+        let fits = format_run_start(&frame(&alias, "reader", true), 94, StyleMode::Plain);
+        let one_short = format_run_start(&frame(&alias, "reader", true), 93, StyleMode::Plain);
+
+        assert!(fits.contains("proxy"), "{fits}");
+        assert!(!one_short.contains("proxy"), "{one_short}");
+    }
+
+    #[test]
+    fn every_read_only_role_is_called_read_only_by_default_not_only_reader() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+
+        assert_eq!(
+            format_run_start(&frame(&alias, "analyst", true), 80, StyleMode::Plain),
+            "╭ dbvalet  app · analyst · read-only default · 8h max\n"
+        );
+    }
+
+    #[test]
+    fn a_44_column_terminal_continues_the_start_frame_on_a_second_line() {
+        let app: DatabaseAlias = "app".parse().unwrap();
+        let baseline: DatabaseAlias = "baseline".parse().unwrap();
+
+        assert_eq!(
+            format_run_start(&frame(&app, "reader", true), 44, StyleMode::Plain),
+            "╭ dbvalet  app · reader · read-only default\n  8h max\n"
+        );
+        assert_eq!(
+            format_run_start(&frame(&baseline, "reader", true), 44, StyleMode::Plain),
+            "╭ dbvalet  baseline · reader\n  read-only default · 8h max\n"
+        );
+    }
+
+    #[test]
+    fn the_styled_start_frame_shows_the_role_in_brass_and_read_write_in_bold_amber() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+
+        let styled = format_run_start(&frame(&alias, "writer", false), 80, StyleMode::Styled);
+
+        assert!(
+            styled.contains(&format!("{BRASS}writer{BRASS:#}")),
+            "{styled:?}"
+        );
+        assert!(
+            styled.contains(&format!("{AMBER_BOLD}read-write{AMBER_BOLD:#}")),
+            "{styled:?}"
+        );
+        assert!(styled.contains(&format!("{BOLD}app{BOLD:#}")), "{styled:?}");
     }
 
     #[test]
     fn the_run_start_frame_escapes_control_characters_in_a_role_name() {
         let alias: DatabaseAlias = "app".parse().unwrap();
-        let frame = RunFrame {
-            alias: &alias,
-            role: "ops\x1b[31m\nforged",
-            read_only: true,
-            port: 54321,
-            ttl: Duration::from_secs(15 * 60),
-            max_ttl: Duration::from_secs(8 * 60 * 60),
-        };
 
         assert_eq!(
-            format_run_start(&frame, StyleMode::Plain),
-            "╭ dbvalet  app · ops\\u{1b}[31m forged (read-only) · 127.0.0.1:54321 · ttl 15m (max 8h)\n"
+            format_run_start(
+                &frame(&alias, "ops\x1b[31m\nforged", true),
+                80,
+                StyleMode::Plain
+            ),
+            "╭ dbvalet  app · ops\\u{1b}[31m forged · read-only default · 8h max\n"
         );
     }
 
+    fn exited(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
     #[test]
-    fn the_plain_run_receipt_counts_queries_and_points_at_the_run_log() {
+    fn the_plain_run_receipt_confirms_the_drop_and_names_the_runs_log_command() {
         assert_eq!(
             format_run_receipt(
-                "dbvalet_aaaaaaaaaaaaaaaa",
-                Some(3),
-                Duration::from_secs(252),
+                "aaaaaaaaaaaaaaaa",
+                exited(0),
+                Some(1),
+                Duration::from_millis(247),
+                80,
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 3 queries · 4m 12s  (dbvalet log --last)\n"
+            "╰ dbvalet  Login dropped · 1 query · 247ms\n  dbvalet log aaaaaaaaaaaaaaaa\n"
         );
         assert_eq!(
             format_run_receipt(
-                "dbvalet_aaaaaaaaaaaaaaaa",
-                Some(1),
-                Duration::from_millis(1_400),
+                "aaaaaaaaaaaaaaaa",
+                exited(0),
+                Some(3),
+                Duration::from_secs(252),
+                80,
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1 query · 1.4s  (dbvalet log --last)\n"
+            "╰ dbvalet  Login dropped · 3 queries · 4m 12s\n  dbvalet log aaaaaaaaaaaaaaaa\n"
         );
     }
 
@@ -1153,12 +1731,260 @@ mod tests {
     fn the_run_receipt_leaves_out_the_count_without_a_sql_log() {
         assert_eq!(
             format_run_receipt(
-                "dbvalet_aaaaaaaaaaaaaaaa",
+                "aaaaaaaaaaaaaaaa",
+                exited(0),
                 None,
                 Duration::from_millis(1_400),
+                80,
                 StyleMode::Plain
             ),
-            "╰ dbvalet  dropped dbvalet_aaaaaaaaaaaaaaaa · 1.4s  (dbvalet log --last)\n"
+            "╰ dbvalet  Login dropped · 1.4s\n  dbvalet log aaaaaaaaaaaaaaaa\n"
+        );
+    }
+
+    #[test]
+    fn the_run_receipt_tells_a_failed_command_apart_from_the_dropped_login() {
+        assert_eq!(
+            format_run_receipt(
+                "aaaaaaaaaaaaaaaa",
+                exited(7),
+                Some(2),
+                Duration::from_millis(1_400),
+                80,
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  Login dropped · command exited 7 · 2 queries · 1.4s\n  \
+             dbvalet log aaaaaaaaaaaaaaaa\n"
+        );
+        assert_eq!(
+            format_run_receipt(
+                "aaaaaaaaaaaaaaaa",
+                ExitStatus::from_raw(9),
+                None,
+                Duration::from_millis(1_400),
+                80,
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  Login dropped · command ended by SIGKILL · 1.4s\n  \
+             dbvalet log aaaaaaaaaaaaaaaa\n"
+        );
+    }
+
+    #[test]
+    fn the_styled_receipt_shows_the_drop_in_green_the_failure_in_red_and_mutes_the_log_command() {
+        let styled = format_run_receipt(
+            "aaaaaaaaaaaaaaaa",
+            exited(7),
+            Some(1),
+            Duration::from_millis(247),
+            80,
+            StyleMode::Styled,
+        );
+
+        assert!(
+            styled.contains(&format!("{EMERALD_BOLD}Login dropped{EMERALD_BOLD:#}")),
+            "{styled:?}"
+        );
+        assert!(
+            styled.contains(&format!("{CORAL_BOLD}command exited 7{CORAL_BOLD:#}")),
+            "{styled:?}"
+        );
+        assert!(
+            styled.ends_with(&format!("  {MUTED}dbvalet log aaaaaaaaaaaaaaaa{MUTED:#}\n")),
+            "{styled:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_plaintext_drop_keeps_the_loopback_opt_in_in_the_retry_command() {
+        assert_eq!(
+            format_drop_recovery(true, StyleMode::Plain),
+            "dbvalet: run `dbvalet gc --allow-plaintext` to retry the cleanup\n"
+        );
+        let styled = format_drop_recovery(true, StyleMode::Styled);
+        assert!(styled.contains("dbvalet gc --allow-plaintext"));
+    }
+
+    #[test]
+    fn a_failed_drop_points_at_gc_for_recovery() {
+        assert_eq!(
+            format_drop_recovery(false, StyleMode::Plain),
+            "dbvalet: run `dbvalet gc` to retry the cleanup\n"
+        );
+    }
+
+    #[test]
+    fn a_44_column_terminal_continues_the_receipt_on_a_second_line() {
+        assert_eq!(
+            format_run_receipt(
+                "aaaaaaaaaaaaaaaa",
+                exited(7),
+                Some(2),
+                Duration::from_millis(1_400),
+                44,
+                StyleMode::Plain
+            ),
+            "╰ dbvalet  Login dropped · command exited 7\n  2 queries · 1.4s\n  \
+             dbvalet log aaaaaaaaaaaaaaaa\n"
+        );
+    }
+
+    #[test]
+    fn the_setup_header_draws_the_key_with_the_command_and_alias_beside_it() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+
+        let header = format_setup_header(Some(&alias), 80, StyleMode::Styled).unwrap();
+        let shown = console::strip_ansi_codes(&header);
+
+        assert_eq!(
+            shown,
+            " ▄████▄\n\
+             ██    █████████████▌   dbvalet setup\n \
+             ▀████▀    ▀▀  ▀██     database app\n\n"
+        );
+    }
+
+    #[test]
+    fn the_setup_header_falls_back_to_a_plain_title_without_color_or_room() {
+        assert_eq!(format_setup_header(None, 80, StyleMode::Plain), None);
+        assert_eq!(format_setup_header(None, 39, StyleMode::Styled), None);
+    }
+
+    #[test]
+    fn an_alias_too_long_to_sit_beside_the_key_gets_the_plain_title() {
+        let alias: DatabaseAlias = "analytics-replica-eu".parse().unwrap();
+
+        assert_eq!(
+            format_setup_header(Some(&alias), 44, StyleMode::Styled),
+            None
+        );
+        assert!(format_setup_header(Some(&alias), 80, StyleMode::Styled).is_some());
+    }
+
+    #[test]
+    fn the_connection_string_prompt_moves_its_guidance_to_a_second_line_when_narrow() {
+        assert_eq!(
+            format_connection_string_prompt(80),
+            "Admin connection string (hidden, saved in the OS keychain)"
+        );
+        assert_eq!(
+            format_connection_string_prompt(32),
+            "Admin connection string\nHidden. Saved to keychain."
+        );
+    }
+
+    #[test]
+    fn a_usage_too_wide_continues_under_its_first_word_and_keeps_the_double_dash_with_the_command()
+    {
+        assert_eq!(
+            wrap_usage("Usage: dbvalet run [OPTIONS] -- <COMMAND>...", 32).as_deref(),
+            Some("Usage: dbvalet run [OPTIONS]\n       -- <COMMAND>...")
+        );
+        assert_eq!(
+            wrap_usage("Usage: dbvalet completions [OPTIONS] <SHELL>", 32).as_deref(),
+            Some("Usage: dbvalet completions\n       [OPTIONS] <SHELL>")
+        );
+        assert_eq!(
+            wrap_usage("Usage: dbvalet run [OPTIONS] -- <COMMAND>...", 80),
+            None
+        );
+    }
+
+    #[test]
+    fn a_style_open_where_a_usage_wraps_is_closed_before_the_break_and_reopened_after_it() {
+        assert_eq!(
+            wrap_usage(
+                "\x1b[1m\x1b[4mUsage:\x1b[0m \x1b[1mdbvalet completions\x1b[0m [OPTIONS] <SHELL>",
+                25
+            )
+            .as_deref(),
+            Some(
+                "\x1b[1m\x1b[4mUsage:\x1b[0m \x1b[1mdbvalet\x1b[0m\n       \
+                 \x1b[1mcompletions\x1b[0m\n       [OPTIONS] <SHELL>"
+            )
+        );
+    }
+
+    #[test]
+    fn the_help_header_shows_the_miniature_key_only_when_styled() {
+        assert_eq!(format_help_header(StyleMode::Plain), None);
+        let header = format_help_header(StyleMode::Styled).unwrap();
+        assert_eq!(
+            console::strip_ansi_codes(&header),
+            "▄▀▀▄▄▄▄▄▄▄▄  dbvalet\n▀▄▄▀  ▀▀ ▀▀"
+        );
+    }
+
+    #[test]
+    fn a_styled_run_log_keeps_every_character_and_styles_names_times_and_kinds() {
+        let log = "run_id: aaaaaaaaaaaaaaaa\n\
+                   role: reader\n\
+                   \n\
+                   2026-11-26T10:00:01Z [Q] select 1\n\
+                   not a statement\n";
+
+        let mut out = Vec::new();
+        let mut styler = RunLogStyler::new(&mut out);
+        for chunk in log.as_bytes().chunks(3) {
+            styler.write_all(chunk).unwrap();
+        }
+        styler.finish().unwrap();
+        let styled = String::from_utf8(out).unwrap();
+
+        assert_eq!(console::strip_ansi_codes(&styled), log);
+        assert!(
+            styled.contains(&format!("{MUTED}role:{MUTED:#} reader\n")),
+            "{styled:?}"
+        );
+        assert!(
+            styled.contains(&format!(
+                "{MUTED}2026-11-26T10:00:01Z{MUTED:#} {BRASS}[Q] {BRASS:#}select 1\n"
+            )),
+            "{styled:?}"
+        );
+        assert!(styled.ends_with("not a statement\n"), "{styled:?}");
+    }
+
+    #[test]
+    fn a_styled_run_logs_last_line_without_a_newline_is_still_written() {
+        let mut out = Vec::new();
+        let mut styler = RunLogStyler::new(&mut out);
+        styler
+            .write_all(b"run_id: aaaaaaaaaaaaaaaa\n\n2026-11-26T10:00:01Z [Q] select 1")
+            .unwrap();
+        styler.finish().unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "{MUTED}run_id:{MUTED:#} aaaaaaaaaaaaaaaa\n\n\
+                 {MUTED}2026-11-26T10:00:01Z{MUTED:#} {BRASS}[Q] {BRASS:#}select 1"
+            )
+        );
+    }
+
+    #[test]
+    fn a_run_log_line_over_the_styling_limit_streams_through_unstyled() {
+        let long = format!("2026-11-26T10:00:01Z [Q] {}\n", "x".repeat(200 * 1024));
+        let log = format!("run_id: a\n\n{long}2026-11-26T10:00:02Z [Q] select 2\n");
+        let mut out = Vec::new();
+        let mut styler = RunLogStyler::new(&mut out);
+        for chunk in log.as_bytes().chunks(8 * 1024) {
+            styler.write_all(chunk).unwrap();
+        }
+        styler.finish().unwrap();
+        let styled = String::from_utf8(out).unwrap();
+
+        assert_eq!(console::strip_ansi_codes(&styled), log);
+        assert!(
+            styled.contains(&format!("\n\n{long}")),
+            "the long line stays plain"
+        );
+        assert!(
+            styled.ends_with(&format!(
+                "{MUTED}2026-11-26T10:00:02Z{MUTED:#} {BRASS}[Q] {BRASS:#}select 2\n"
+            )),
+            "the next line is styled again"
         );
     }
 
@@ -1194,6 +2020,78 @@ mod tests {
         assert_eq!(format_age("2026-11-26T10:20:00Z", now()), "0s ago");
         assert_eq!(format_age("", now()), "");
         assert_eq!(format_age("2026-11-26T10:15", now()), "");
+    }
+
+    #[test]
+    fn a_44_column_run_table_keeps_the_run_id_role_and_command() {
+        let runs = [
+            RunSummary {
+                database: "baseline".to_owned(),
+                ..run(
+                    "bbbbbbbbbbbbbbbb",
+                    "2026-11-26T10:11:00Z",
+                    "writer",
+                    Some(12),
+                )
+            },
+            RunSummary {
+                database: "baseline".to_owned(),
+                ..run("aaaaaaaaaaaaaaaa", "2026-11-24T10:15:30Z", "reader", None)
+            },
+        ];
+
+        assert_eq!(
+            format_run_table(&runs, now(), 44, StyleMode::Plain),
+            "RUN ID            ROLE    COMMAND\n\
+             bbbbbbbbbbbbbbbb  writer  psql -c 'select 1'\n\
+             aaaaaaaaaaaaaaaa  reader  psql -c 'select 1'\n"
+        );
+    }
+
+    #[test]
+    fn a_32_column_run_list_keeps_a_command_preview_even_with_long_names() {
+        let runs = [RunSummary {
+            database: "production01".to_owned(),
+            ..run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-24T10:15:30Z",
+                "analytics_ro",
+                None,
+            )
+        }];
+
+        let plain = format_run_table(&runs, now(), 32, StyleMode::Plain);
+        let styled = format_run_table(&runs, now(), 32, StyleMode::Styled);
+
+        assert_eq!(
+            plain,
+            "aaaaaaaaaaaaaaaa · production01\n  \
+             analytics_ro · psql -c 'selec…\n"
+        );
+        assert_eq!(console::strip_ansi_codes(&styled), plain);
+    }
+
+    #[test]
+    fn a_run_list_too_narrow_for_the_whole_database_cuts_it_short_beside_the_run_id() {
+        let runs = [RunSummary {
+            database: "production-eu-west-replica".to_owned(),
+            ..run(
+                "aaaaaaaaaaaaaaaa",
+                "2026-11-24T10:15:30Z",
+                "analytics_ro",
+                None,
+            )
+        }];
+
+        let plain = format_run_table(&runs, now(), 30, StyleMode::Plain);
+        let styled = format_run_table(&runs, now(), 30, StyleMode::Styled);
+
+        assert_eq!(
+            plain,
+            "aaaaaaaaaaaaaaaa · production…\n  \
+             analytics_ro · psql -c 'sel…\n"
+        );
+        assert_eq!(console::strip_ansi_codes(&styled), plain);
     }
 
     #[test]
@@ -1272,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_styled_run_table_shows_the_role_as_a_bold_badge_and_mutes_the_age() {
+    fn a_styled_run_table_shows_the_role_in_brass_and_mutes_the_age() {
         let table = format_run_table(
             &[run(
                 "aaaaaaaaaaaaaaaa",
@@ -1286,7 +2184,7 @@ mod tests {
         );
 
         assert!(
-            table.contains(&format!("{BOLD}writer{BOLD:#}")),
+            table.contains(&format!("{BRASS}writer{BRASS:#}")),
             "{table:?}"
         );
         assert!(
@@ -1362,6 +2260,73 @@ mod tests {
     }
 
     #[test]
+    fn a_44_column_status_keeps_the_state_login_and_role_and_leaves_out_the_rest() {
+        let entries = [
+            entry(
+                EntryState::Active,
+                None,
+                Some(run(
+                    "aaaaaaaaaaaaaaaa",
+                    "2026-11-26T10:11:00Z",
+                    "reader",
+                    Some(2),
+                )),
+            ),
+            entry(EntryState::Orphaned, Some(true), None),
+        ];
+
+        assert_eq!(
+            format_status(&entries, now(), Some(44), StyleMode::Plain),
+            "STATE     LOGIN                     ROLE\n\
+             active    dbvalet_aaaaaaaaaaaaaaaa  reader\n\
+             orphaned  dbvalet_aaaaaaaaaaaaaaaa\n\
+             hint: 1 orphaned login\n      \
+             run `dbvalet gc`\n"
+        );
+    }
+
+    #[test]
+    fn the_styled_cleanup_hint_fits_in_44_columns_without_backticks() {
+        let entries = [entry(EntryState::Orphaned, Some(true), None)];
+        let styled = format_status(&entries, now(), Some(44), StyleMode::Styled);
+        assert!(
+            console::strip_ansi_codes(&styled)
+                .ends_with("hint: 1 orphaned login waits for dbvalet gc\n")
+        );
+    }
+
+    #[test]
+    fn a_32_column_status_stacks_each_login_over_its_state_role_and_database() {
+        let entries = [
+            entry(
+                EntryState::Active,
+                None,
+                Some(run(
+                    "aaaaaaaaaaaaaaaa",
+                    "2026-11-26T10:11:00Z",
+                    "reader",
+                    Some(2),
+                )),
+            ),
+            entry(EntryState::Orphaned, Some(true), None),
+        ];
+
+        let plain = format_status(&entries, now(), Some(32), StyleMode::Plain);
+        let styled = format_status(&entries, now(), Some(32), StyleMode::Styled);
+
+        assert_eq!(
+            plain,
+            "dbvalet_aaaaaaaaaaaaaaaa\n  \
+             active · reader · app\n\
+             dbvalet_aaaaaaaaaaaaaaaa\n  \
+             orphaned · app\n\
+             hint: 1 orphaned login\n      \
+             run `dbvalet gc`\n"
+        );
+        assert_eq!(console::strip_ansi_codes(&styled), plain.replace('`', ""));
+    }
+
+    #[test]
     fn status_lists_an_active_run_with_its_port_and_pid_and_an_orphan_with_the_gc_hint() {
         let entries = [
             entry(
@@ -1378,7 +2343,7 @@ mod tests {
         ];
 
         assert_eq!(
-            format_status(&entries, now(), StyleMode::Plain),
+            format_status(&entries, now(), None, StyleMode::Plain),
             "STATE     DB   LOGIN                     ROLE    PROXY            PID   AGE\n\
              active    app  dbvalet_aaaaaaaaaaaaaaaa  reader  127.0.0.1:54321  4242  4m ago\n\
              orphaned  app  dbvalet_aaaaaaaaaaaaaaaa\n\
@@ -1389,13 +2354,17 @@ mod tests {
     #[test]
     fn status_with_an_empty_ledger_says_nothing_is_running() {
         assert_eq!(
-            format_status(&[], now(), StyleMode::Plain),
+            format_status(&[], now(), Some(32), StyleMode::Plain),
+            "No active or orphaned logins.\n"
+        );
+        assert_eq!(
+            format_status(&[], now(), None, StyleMode::Plain),
             "No active runs or orphaned logins.\n"
         );
     }
 
     #[test]
-    fn a_writable_orphans_role_is_amber_and_a_held_entrys_role_is_neutral() {
+    fn a_writable_orphans_role_is_bold_amber_and_a_held_entrys_role_is_brass() {
         let writable = entry(
             EntryState::Orphaned,
             Some(false),
@@ -1417,14 +2386,14 @@ mod tests {
             )),
         );
 
-        let shown = format_status(&[writable, held], now(), StyleMode::Styled);
+        let shown = format_status(&[writable, held], now(), None, StyleMode::Styled);
 
         assert!(
-            shown.contains(&format!("{AMBER}writer{AMBER:#}")),
+            shown.contains(&format!("{AMBER_BOLD}writer{AMBER_BOLD:#}")),
             "{shown:?}"
         );
         assert!(
-            shown.contains(&format!("{BOLD}owner {BOLD:#}")),
+            shown.contains(&format!("{BRASS}owner {BRASS:#}")),
             "{shown:?}"
         );
     }

@@ -2018,14 +2018,16 @@ mod tests {
         };
 
         let text = format_header(&header, &sample_secrets());
-        let shown = crate::ui::format_run_start(&frame, crate::ui::StyleMode::Plain);
+        // Wide enough to keep the frame on one line.
+        let shown = crate::ui::format_run_start(&frame, 120, crate::ui::StyleMode::Plain);
 
         assert!(
             text.contains("role: postgresql://admin:[REDACTED]@db.example/app\n"),
             "{text}"
         );
         assert!(
-            shown.contains(" · postgresql://admin:[REDACTED]@db.example/app (read-only) · "),
+            shown
+                .contains(" · postgresql://admin:[REDACTED]@db.example/app · read-only default · "),
             "{shown}"
         );
         assert!(!text.contains("pw-role-key-71") && !shown.contains("pw-role-key-71"));

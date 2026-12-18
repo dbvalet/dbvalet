@@ -41,9 +41,11 @@ You need a PostgreSQL 15 or later database you can reach, a login for it that is
 
 ```
 $ dbvalet setup app
-┌  dbvalet setup
-│
-◇  Admin connection string
+ ▄████▄
+██    █████████████▌   dbvalet setup
+ ▀████▀    ▀▀  ▀██     database app
+
+◇  Admin connection string (hidden, saved in the OS keychain)
 │  ▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪
 │
 ◇  Connecting to db.example.test:5432/app
@@ -63,9 +65,9 @@ $ dbvalet setup app
 │  ✓  the keychain holds an admin login for `app`
 │  ✓  `app_admin` connects to db.example.test:5432/app
 │  ✓  TLS verify-full using the OS trust store
-│  ✓  PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1) is 15 or later
+│  ✓  PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1)
 │  ✓  `app_admin` has CREATEROLE
-│  ✓  `app_admin` can end the sessions of logins it creates, because dbvalet sets createrole_self_grant on PostgreSQL 16 and later
+│  ✓  `app_admin` can end the sessions of logins it creates
 │  ✓  role `reader` (`dbvalet_reader`) has no dangerous attributes or memberships
 │  ✓  `app_admin` holds ADMIN on role `reader` (`dbvalet_reader`)
 │
@@ -110,17 +112,22 @@ dbvalet run -- claude
 Any command works. The child gets `DATABASE_URL` and the usual `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, all pointing at the proxy. For example, with `psql` and a table of your own:
 
 ```
-$ dbvalet run -- psql -c 'SELECT count(*) FROM orders'
-╭ dbvalet  app · reader (read-only) · 127.0.0.1:35013 · ttl 15m (max 8h)
- count
--------
-     3
-(1 row)
-
-╰ dbvalet  dropped dbvalet_mbaujwlfy3pvali4 · 1 query · 247ms  (dbvalet log --last)
+$ dbvalet run -- psql -Atc 'SELECT count(*) FROM orders'
+╭ dbvalet  app · reader · read-only default · 8h max
+3
+╰ dbvalet  Login dropped · 1 query · 247ms
+  dbvalet log yegcqit5qwic5gce
 ```
 
-On a terminal, dbvalet prints a line when the run starts, and another once the command has exited and dbvalet has dropped the login. The first shows the database, the role, the proxy's address, how far ahead the login's password is kept valid (`ttl`) and the longest the run may keep the login (`max`). The last shows the login it dropped, how many queries the run log recorded (left out with `--no-sql-log`) and how long the run took. Both go to stderr, so the command's own output is untouched. `--quiet` (`-q`) leaves them out; errors still print. When stderr isn't a terminal, dbvalet prints neither, as before.
+The first line shows the database, role, default transaction mode and maximum access time. Here, `reader` starts transactions read-only. PostgreSQL grants determine what the command can do. On wider terminals the line also shows the local proxy address and the rolling password lifetime (`ttl`).
+
+The receipt confirms that dbvalet dropped the temporary login. It shows how long the run took and how many queries it logged (omitted with `--no-sql-log`). Copy the `dbvalet log` command to inspect this exact run, even if another run has started since.
+
+If the command fails, the receipt shows its exit code or signal alongside the cleanup result. If the access time runs out first, dbvalet ends database access and leaves the command running. You'll see an expiry notice instead of a receipt.
+
+If dbvalet can't drop the login on exit or at expiry, it prints the error and a retry command, even with `--quiet`. Resolve the reported problem, then run `dbvalet gc` for TLS or `dbvalet gc --allow-plaintext` for a local plaintext run.
+
+The heading and receipt go to stderr only when it's a terminal. The command's own output passes through unchanged. Use `--quiet` (`-q`) to hide both and still see errors.
 
 `--role` picks a role from `dbvalet.toml` (`reader` by default), and `--db` picks the database when the file lists more than one. Leave `--db` out when stdin and stderr are both terminals, and dbvalet asks which one:
 
@@ -129,19 +136,20 @@ $ dbvalet run -- psql -Atc 'SELECT current_database()'
 ◇  Which database?
 │  app
 │
-╭ dbvalet  app · reader (read-only) · 127.0.0.1:33977 · ttl 15m (max 8h)
+╭ dbvalet  app · reader · read-only default · 8h max
 app
-╰ dbvalet  dropped dbvalet_cyz37nnzmbuq2pjk · 1 query · 242ms  (dbvalet log --last)
+╰ dbvalet  Login dropped · 1 query · 242ms
+  dbvalet log cyz37nnzmbuq2pjk
 ```
 
 Otherwise dbvalet asks for `--db` instead. `run` returns the command's exit code.
 
-**4. Read the run log.** `dbvalet log` lists recent runs, newest first. On a terminal it shows a table, with each command cut to fit the line:
+**4. Read the run log.** `dbvalet log` lists recent runs, newest first. On a wide terminal it shows a table, with each command cut to fit the line. In a narrow window, the full run ID appears above the role and command. The database sits beside the ID, cut short when the window is too narrow for all of it. Use `dbvalet log <run-id>` to see the details.
 
 ```
 $ dbvalet log
 AGE     RUN ID            DB   ROLE    QUERIES  COMMAND
-0s ago  yegcqit5qwic5gce  app  reader  1        psql -c 'SELECT count(*) FROM orders'
+0s ago  yegcqit5qwic5gce  app  reader  1        psql -Atc 'SELECT count(*) FROM orders'
 0s ago  jq3wjrmi3bucl57c  app  reader  0        dbvalet status
 ```
 
@@ -149,14 +157,14 @@ When the output goes to a file or another program, it's one line per run:
 
 ```
 $ dbvalet log | cat
-2026-12-08T16:19:51Z  yegcqit5qwic5gce  app  reader  psql -c 'SELECT count(*) FROM orders'
+2026-12-08T16:19:51Z  yegcqit5qwic5gce  app  reader  psql -Atc 'SELECT count(*) FROM orders'
 2026-12-08T16:19:51Z  jq3wjrmi3bucl57c  app  reader  dbvalet status
 ```
 
-`dbvalet log --last` prints the newest run, and `dbvalet log <run-id>` prints any one:
+`dbvalet log --last` prints the newest run. Use the ID from a receipt to inspect a specific run. Pipe it to another program for the plain log.
 
 ```
-$ dbvalet log --last
+$ dbvalet log yegcqit5qwic5gce | cat
 run_id: yegcqit5qwic5gce
 started_at: 2026-12-08T16:19:51Z
 database: app
@@ -166,7 +174,7 @@ max_ttl: 480m
 sql_log: enabled
 pid: 12526
 proxy_port: 46533
-command: psql -c 'SELECT count(*) FROM orders'
+command: psql -Atc 'SELECT count(*) FROM orders'
 
 2026-12-08T16:19:51Z [Q] SELECT count(*) FROM orders
 ```
@@ -175,7 +183,7 @@ Add `--json` for scripts: `dbvalet log --json` prints the list, and `dbvalet log
 
 The log holds the statement text the command sends, not the values bound to prepared statements. The run token and the login's password are always replaced with `[REDACTED]`. Passwords written in SQL, such as `ALTER ROLE … PASSWORD '…'`, are redacted too, but only on a best-effort basis. A statement over 64 KiB, or one that can't be decoded, is logged as a marker instead of its text. To keep SQL text and command arguments off disk, use `dbvalet run --no-sql-log -- claude`. Logs are under `~/.local/state/dbvalet/runs/`, or `$XDG_STATE_HOME/dbvalet/runs/` when that's set.
 
-**5. See what's running.** `dbvalet status` lists the runs still going, and the logins that killed runs left behind. `--json` prints the same as JSON.
+**5. See what's running.** `dbvalet status` lists the runs still going, and the logins that killed runs left behind. In a narrow window, use `--json` to see every field.
 
 ```
 $ dbvalet status
@@ -252,7 +260,9 @@ Then open a new shell.
 
 ## Colour
 
-On a terminal, dbvalet styles its output. It writes plain text when the output isn't a terminal, when `NO_COLOR` is set to anything but an empty value, or when `TERM` is `dumb`. `--color never` turns styling off, and `--color always` turns it on even then, where the output has a styled form. JSON, the one-line-per-run list `dbvalet log` prints when its output isn't a terminal, and one run's log are always plain.
+dbvalet uses your terminal's colours. During a slow start, a small key takes shape until dbvalet hands the terminal to your command. Use `--color never` to turn off colour and the spinner, or set `NO_COLOR` to a nonempty value. Styling is also off by default when `TERM` is `dumb` or the output goes to a pipe or file.
+
+`--color always` forces colour where supported. JSON and piped logs stay plain. On a colour terminal, `dbvalet log <run-id>` highlights statement types and dims timestamps.
 
 ## What dbvalet promises
 

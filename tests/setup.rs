@@ -478,3 +478,49 @@ fn sighup_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
 fn sigint_at_the_connection_string_prompt_restores_echo_and_the_cursor() {
     a_signal_at_the_connection_string_prompt_restores_the_terminal("setup-sigint", Signal::SIGINT);
 }
+
+#[test]
+fn on_a_colour_terminal_setup_opens_with_the_key_beside_its_name_and_alias() {
+    let dir = empty_dir("setup-key-header");
+
+    let run = answer_setup(
+        &dir,
+        &["setup-key-header"],
+        false,
+        &[("Admin connection string", ESCAPE)],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(
+        run.terminal.contains("██    █████████████▌"),
+        "{}",
+        run.terminal
+    );
+    assert!(run.terminal.contains("dbvalet setup"), "{}", run.terminal);
+    assert!(
+        run.terminal.contains("setup-key-header"),
+        "{}",
+        run.terminal
+    );
+    assert!(
+        run.terminal.contains("hidden, saved in the OS keychain"),
+        "{}",
+        run.terminal
+    );
+}
+
+#[test]
+fn with_color_never_setup_opens_with_a_plain_title_and_no_key() {
+    let dir = empty_dir("setup-plain-header");
+
+    let run = answer_setup(
+        &dir,
+        &["--color=never", "setup-plain-header"],
+        false,
+        &[("Admin connection string", ESCAPE)],
+    );
+
+    assert_eq!(run.status.code(), Some(1), "terminal: {}", run.terminal);
+    assert!(!run.terminal.contains('█'), "{}", run.terminal);
+    assert!(run.terminal.contains("dbvalet setup"), "{}", run.terminal);
+}

@@ -109,7 +109,9 @@ pub async fn init(
     )?;
     let create_role = create_role_check(user, &rights);
     if !create_role.passed {
-        return Err(InitError::CantCreateLogins(create_role.message));
+        return Err(InitError::CantCreateLogins(
+            create_role.message().into_owned(),
+        ));
     }
     let version_num = rights.server_version_num;
 

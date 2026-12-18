@@ -1,5 +1,6 @@
 //! The checks `dbvalet doctor` prints.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -19,21 +20,37 @@ use crate::runlog::name_label;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub passed: bool,
-    pub message: String,
+    pub headline: String,
+    pub hint: Option<String>,
 }
 
 impl Check {
     fn passed(message: String) -> Self {
         Self {
             passed: true,
-            message,
+            headline: message,
+            hint: None,
+        }
+    }
+
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// The full message used by plain output, JSON and init.
+    pub fn message(&self) -> Cow<'_, str> {
+        match &self.hint {
+            Some(hint) => Cow::Owned(format!("{}: {hint}", self.headline)),
+            None => Cow::Borrowed(&self.headline),
         }
     }
 
     fn failed(message: String) -> Self {
         Self {
             passed: false,
-            message,
+            headline: message,
+            hint: None,
         }
     }
 }
@@ -41,7 +58,7 @@ impl Check {
 impl fmt::Display for Check {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let status = if self.passed { "ok  " } else { "FAIL" };
-        write!(f, "{status} {}", self.message)
+        write!(f, "{status} {}", self.message())
     }
 }
 
@@ -53,7 +70,20 @@ pub async fn doctor(
 ) -> Vec<Check> {
     let admin = match keychain::load(alias, allow_plaintext) {
         Ok(admin) => admin,
-        Err(err) => return vec![Check::failed(err.to_string())],
+        Err(err) => {
+            let message = err.to_string();
+            // These diagnostics contain only a validated alias before the advice.
+            if matches!(
+                err,
+                keychain::KeychainError::NoEntry { .. }
+                    | keychain::KeychainError::Unreadable { .. }
+                    | keychain::KeychainError::Ambiguous { .. }
+            ) && let Some((headline, hint)) = message.split_once(": ")
+            {
+                return vec![Check::failed(headline.to_owned()).with_hint(hint)];
+            }
+            return vec![Check::failed(message)];
+        }
     };
     let mut checks = vec![Check::passed(format!(
         "the keychain holds an admin login for `{alias}`"
@@ -165,8 +195,10 @@ fn group_grant_checks(
         ))
     } else {
         Check::failed(format!(
-            "`{user}` doesn't hold ADMIN on role `{role_name}` (`{member_of}`): \
-             as a superuser, run GRANT {group} TO {quoted_user} WITH ADMIN OPTION"
+            "`{user}` doesn't hold ADMIN on role `{role_name}` (`{member_of}`)"
+        ))
+        .with_hint(format!(
+            "as a superuser, run GRANT {group} TO {quoted_user} WITH ADMIN OPTION"
         ))
     }];
     match set {
@@ -174,11 +206,15 @@ fn group_grant_checks(
         Some(true) => checks.push(Check::passed(format!(
             "`{user}` can hand what role `{role_name}`'s logins create to `{member_of}`"
         ))),
-        Some(false) => checks.push(Check::failed(format!(
-            "`{user}` lacks SET on `{member_of}`, which PostgreSQL 16.16, 17.12, 18.7 and later \
-             need to hand what role `{role_name}`'s logins create to it: \
-             as a superuser, run GRANT {group} TO {quoted_user} WITH SET TRUE"
-        ))),
+        Some(false) => {
+            let failure = Check::failed(format!(
+                "`{user}` lacks SET on `{member_of}`, which PostgreSQL 16.16, 17.12, 18.7 and later \
+                 need to hand what role `{role_name}`'s logins create to it"
+            ));
+            checks.push(failure.with_hint(format!(
+                "as a superuser, run GRANT {group} TO {quoted_user} WITH SET TRUE"
+            )));
+        }
     }
     checks
 }
@@ -237,9 +273,8 @@ fn version_check(rights: &Rights) -> Check {
     if rights.server_version_num >= MINIMUM_SERVER_VERSION_NUM {
         Check::passed(format!("PostgreSQL {version} is 15 or later"))
     } else {
-        Check::failed(format!(
-            "PostgreSQL {version} is end-of-life: dbvalet needs 15 or later"
-        ))
+        Check::failed(format!("PostgreSQL {version} is end-of-life"))
+            .with_hint("dbvalet needs 15 or later")
     }
 }
 
@@ -251,8 +286,8 @@ pub(super) fn create_role_check(user: &str, rights: &Rights) -> Check {
     } else if rights.create_role {
         Check::passed(format!("`{user}` has CREATEROLE"))
     } else {
-        Check::failed(format!(
-            "`{user}` has neither SUPERUSER nor CREATEROLE: as a superuser, \
+        Check::failed(format!("`{user}` has neither SUPERUSER nor CREATEROLE")).with_hint(format!(
+            "as a superuser, \
              run ALTER ROLE {quoted} CREATEROLE, or use your provider's admin login"
         ))
     }
@@ -285,9 +320,9 @@ fn end_sessions_check(user: &str, rights: &Rights) -> Check {
             ));
         }
         return Check::failed(format!(
-            "`{user}` can't end the sessions of logins it creates because it has NOINHERIT: \
-             run ALTER ROLE {quoted} INHERIT"
-        ));
+            "`{user}` can't end the sessions of logins it creates because it has NOINHERIT"
+        ))
+        .with_hint(format!("run ALTER ROLE {quoted} INHERIT"));
     }
     if rights.server_version_num >= CREATEROLE_SELF_GRANT_VERSION_NUM {
         let grant_fix = if rights.signal_backend_member || !rights.inherit {
@@ -295,10 +330,9 @@ fn end_sessions_check(user: &str, rights: &Rights) -> Check {
         } else {
             format!("GRANT pg_signal_backend TO {quoted}")
         };
-        return Check::failed(format!(
-            "`{user}` can't end other roles' sessions: \
-             as a superuser, run ALTER ROLE {quoted} CREATEROLE, or {grant_fix}"
-        ));
+        return Check::failed(format!("`{user}` can't end other roles' sessions")).with_hint(
+            format!("as a superuser, run ALTER ROLE {quoted} CREATEROLE, or {grant_fix}"),
+        );
     }
     let fix = if !rights.inherit && rights.signal_backend_member {
         format!("ALTER ROLE {quoted} INHERIT")
@@ -310,9 +344,8 @@ fn end_sessions_check(user: &str, rights: &Rights) -> Check {
     } else {
         format!("ALTER ROLE {quoted} CREATEROLE, or GRANT pg_signal_backend TO {quoted}")
     };
-    Check::failed(format!(
-        "`{user}` can't end other roles' sessions: as a superuser, run {fix}"
-    ))
+    Check::failed(format!("`{user}` can't end other roles' sessions"))
+        .with_hint(format!("as a superuser, run {fix}"))
 }
 
 fn describe_query_error(err: &tokio_postgres::Error) -> String {
@@ -350,7 +383,7 @@ mod tests {
         });
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "PostgreSQL 14.25 is end-of-life: dbvalet needs 15 or later"
         );
     }
@@ -362,7 +395,7 @@ mod tests {
             ..pg("15.0", 150000)
         });
         assert!(check.passed);
-        assert_eq!(check.message, "PostgreSQL 15.0 is 15 or later");
+        assert_eq!(check.message(), "PostgreSQL 15.0 is 15 or later");
     }
 
     #[test]
@@ -375,7 +408,7 @@ mod tests {
             },
         );
         assert!(check.passed);
-        assert_eq!(check.message, "`admin` is a superuser");
+        assert_eq!(check.message(), "`admin` is a superuser");
     }
 
     #[test]
@@ -388,7 +421,7 @@ mod tests {
             },
         );
         assert!(check.passed);
-        assert_eq!(check.message, "`admin` has CREATEROLE");
+        assert_eq!(check.message(), "`admin` has CREATEROLE");
     }
 
     #[test]
@@ -396,7 +429,7 @@ mod tests {
         let check = create_role_check("postgres.proj-1", &pg("16.4", 160004));
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`postgres.proj-1` has neither SUPERUSER nor CREATEROLE: as a superuser, \
              run ALTER ROLE \"postgres.proj-1\" CREATEROLE, or use your provider's admin login"
         );
@@ -413,7 +446,7 @@ mod tests {
         );
         assert!(check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`admin` can end other roles' sessions, as a superuser"
         );
     }
@@ -430,7 +463,7 @@ mod tests {
         );
         assert!(check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`admin` can end other roles' sessions, through pg_signal_backend"
         );
     }
@@ -446,7 +479,7 @@ mod tests {
         );
         assert!(check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`admin` can end the sessions of logins it creates, \
              because dbvalet sets createrole_self_grant on PostgreSQL 16 and later"
         );
@@ -463,7 +496,7 @@ mod tests {
         );
         assert!(check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`app-admin` can end the sessions of logins it creates, \
              because dbvalet adds it as a member of each login"
         );
@@ -481,7 +514,7 @@ mod tests {
         );
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`app-admin` can't end the sessions of logins it creates because it has NOINHERIT: \
              run ALTER ROLE \"app-admin\" INHERIT"
         );
@@ -492,7 +525,7 @@ mod tests {
         let check = end_sessions_check("plain", &pg("15.20", 150020));
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`plain` can't end other roles' sessions: \
              as a superuser, run ALTER ROLE \"plain\" CREATEROLE, \
              or GRANT pg_signal_backend TO \"plain\""
@@ -512,7 +545,7 @@ mod tests {
         );
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`plain` can't end other roles' sessions: \
              as a superuser, run ALTER ROLE \"plain\" INHERIT"
         );
@@ -530,7 +563,7 @@ mod tests {
         );
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`plain` can't end other roles' sessions: \
              as a superuser, run ALTER ROLE \"plain\" CREATEROLE INHERIT, \
              or GRANT pg_signal_backend TO \"plain\" and ALTER ROLE \"plain\" INHERIT"
@@ -542,7 +575,7 @@ mod tests {
         let check = end_sessions_check("Db\"Admin", &pg("16.4", 160004));
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`Db\"Admin` can't end other roles' sessions: \
              as a superuser, run ALTER ROLE \"Db\"\"Admin\" CREATEROLE, \
              or GRANT pg_signal_backend TO \"Db\"\"Admin\""
@@ -561,7 +594,7 @@ mod tests {
         );
         assert!(!check.passed);
         assert_eq!(
-            check.message,
+            check.message(),
             "`plain` can't end other roles' sessions: \
              as a superuser, run ALTER ROLE \"plain\" CREATEROLE, \
              or GRANT pg_signal_backend TO \"plain\" WITH INHERIT TRUE"
@@ -575,7 +608,7 @@ mod tests {
         let system_check = tls_check(&system);
         assert!(system_check.passed);
         assert_eq!(
-            system_check.message,
+            system_check.message(),
             "TLS verify-full using the OS trust store"
         );
 
@@ -591,7 +624,7 @@ mod tests {
         let custom_check = tls_check(&custom);
         assert!(custom_check.passed);
         assert_eq!(
-            custom_check.message,
+            custom_check.message(),
             "TLS verify-full using sslrootcert `/etc/ssl/rds-ca.pem`"
         );
 
@@ -600,7 +633,7 @@ mod tests {
         let plaintext_check = tls_check(&plaintext);
         assert!(plaintext_check.passed);
         assert_eq!(
-            plaintext_check.message,
+            plaintext_check.message(),
             "plaintext on localhost (--allow-plaintext)"
         );
     }
@@ -611,11 +644,14 @@ mod tests {
         let checks = group_grant_checks("Db\"Admin", "reader", "app reader", false, None);
         assert_eq!(
             checks,
-            vec![Check::failed(
-                "`Db\"Admin` doesn't hold ADMIN on role `reader` (`app reader`): \
-                 as a superuser, run GRANT \"app reader\" TO \"Db\"\"Admin\" WITH ADMIN OPTION"
-                    .to_owned()
-            )]
+            vec![
+                Check::failed(
+                    "`Db\"Admin` doesn't hold ADMIN on role `reader` (`app reader`)".to_owned()
+                )
+                .with_hint(
+                    "as a superuser, run GRANT \"app reader\" TO \"Db\"\"Admin\" WITH ADMIN OPTION"
+                )
+            ]
         );
     }
 
@@ -628,10 +664,10 @@ mod tests {
                 Check::passed("`admin` holds ADMIN on role `writer` (`app_writer`)".to_owned()),
                 Check::failed(
                     "`admin` lacks SET on `app_writer`, which PostgreSQL 16.16, 17.12, 18.7 \
-                     and later need to hand what role `writer`'s logins create to it: \
-                     as a superuser, run GRANT \"app_writer\" TO \"admin\" WITH SET TRUE"
+                     and later need to hand what role `writer`'s logins create to it"
                         .to_owned()
-                ),
+                )
+                .with_hint("as a superuser, run GRANT \"app_writer\" TO \"admin\" WITH SET TRUE"),
             ]
         );
     }
@@ -649,6 +685,55 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_colon_in_a_missing_role_stays_in_the_diagnosis() {
+        use crate::ui::{StyleMode, format_doctor};
+        let check = group_role_check("team: reader", "group: one", GroupRoleStatus::Missing);
+        let report = format_doctor(
+            &"app".parse().unwrap(),
+            &[check],
+            std::time::Duration::ZERO,
+            StyleMode::Styled,
+        );
+        assert!(
+            report.contains("role `team: reader` (`group: one`) doesn't exist in PostgreSQL"),
+            "{report}"
+        );
+        assert!(!report.contains("hint:"));
+    }
+
+    #[test]
+    fn grant_advice_keeps_colons_in_the_role_and_in_the_sql() {
+        use crate::ui::{StyleMode, format_doctor, format_doctor_json};
+        let checks = group_grant_checks("app: admin", "team: reader", "group: one", false, None);
+        let alias = "app".parse().unwrap();
+        let styled = format_doctor(
+            &alias,
+            &checks,
+            std::time::Duration::ZERO,
+            StyleMode::Styled,
+        );
+        let shown = console::strip_ansi_codes(&styled);
+        assert!(
+            shown.contains(
+                "`app: admin` doesn't hold ADMIN on role `team: reader` (`group: one`)\n"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains(
+            r#"hint: as a superuser, run GRANT "group: one" TO "app: admin" WITH ADMIN OPTION"#
+        ));
+        let plain = format_doctor(&alias, &checks, std::time::Duration::ZERO, StyleMode::Plain);
+        let json = format_doctor_json(&alias, &checks, std::time::Duration::ZERO, None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let expected = concat!(
+            "`app: admin` doesn't hold ADMIN on role `team: reader` (`group: one`): ",
+            r#"as a superuser, run GRANT "group: one" TO "app: admin" WITH ADMIN OPTION"#
+        );
+        assert_eq!(plain, format!("FAIL {expected}\n"));
+        assert_eq!(parsed["checks"][0]["message"], expected);
     }
 
     #[test]
@@ -684,7 +769,7 @@ mod tests {
     fn an_admin_named_with_terminal_controls_is_shown_escaped_and_altered_by_its_exact_name() {
         let check = create_role_check("ad\x1b[2J\n\tmin", &pg("16.4", 160004));
         assert_eq!(
-            check.message,
+            check.message(),
             r#"`ad\u{1b}[2J\u{a}\u{9}min` has neither SUPERUSER nor CREATEROLE: as a superuser, run ALTER ROLE U&"ad\001B[2J\000A\0009min" CREATEROLE, or use your provider's admin login"#
         );
     }
@@ -698,7 +783,10 @@ mod tests {
                 ..pg("16.4", 160004)
             },
         );
-        assert_eq!(check.message, r"`ad\u{1b}[2J\u{a}\u{9}min` is a superuser");
+        assert_eq!(
+            check.message(),
+            r"`ad\u{1b}[2J\u{a}\u{9}min` is a superuser"
+        );
     }
 
     #[test]
@@ -711,7 +799,7 @@ mod tests {
             },
         );
         assert_eq!(
-            check.message,
+            check.message(),
             r#"`ad\u{1b}[2J\u{a}\u{9}min` can't end other roles' sessions: as a superuser, run ALTER ROLE U&"ad\001B[2J\000A\0009min" CREATEROLE INHERIT, or GRANT pg_signal_backend TO U&"ad\001B[2J\000A\0009min" and ALTER ROLE U&"ad\001B[2J\000A\0009min" INHERIT"#
         );
     }
@@ -728,7 +816,7 @@ mod tests {
             },
         );
         assert_eq!(
-            check.message,
+            check.message(),
             r#"`ad\u{1b}[2J\u{a}\u{9}min` can't end the sessions of logins it creates because it has NOINHERIT: run ALTER ROLE U&"ad\001B[2J\000A\0009min" INHERIT"#
         );
     }
@@ -746,12 +834,16 @@ mod tests {
             checks,
             vec![
                 Check::failed(
-                    r#"`ad\u{1b}[2J\u{a}\u{9}min` doesn't hold ADMIN on role `k\u{1b}[2J\u{a}\u{9}x` (`g\u{a}rp`): as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH ADMIN OPTION"#
-                        .to_owned()
+                    r#"`ad\u{1b}[2J\u{a}\u{9}min` doesn't hold ADMIN on role `k\u{1b}[2J\u{a}\u{9}x` (`g\u{a}rp`)"#.to_owned()
+                )
+                .with_hint(
+                    r#"as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH ADMIN OPTION"#
                 ),
                 Check::failed(
-                    r#"`ad\u{1b}[2J\u{a}\u{9}min` lacks SET on `g\u{a}rp`, which PostgreSQL 16.16, 17.12, 18.7 and later need to hand what role `k\u{1b}[2J\u{a}\u{9}x`'s logins create to it: as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH SET TRUE"#
-                        .to_owned()
+                    r#"`ad\u{1b}[2J\u{a}\u{9}min` lacks SET on `g\u{a}rp`, which PostgreSQL 16.16, 17.12, 18.7 and later need to hand what role `k\u{1b}[2J\u{a}\u{9}x`'s logins create to it"#.to_owned()
+                )
+                .with_hint(
+                    r#"as a superuser, run GRANT U&"g\000Arp" TO U&"ad\001B[2J\000A\0009min" WITH SET TRUE"#
                 ),
             ]
         );
@@ -779,7 +871,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            tls_check(&endpoint).message,
+            tls_check(&endpoint).message(),
             r"TLS verify-full using sslrootcert `/etc/ssl/ca\u{202e}mep.pem`"
         );
     }

@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::DatabaseAlias;
 use crate::config::RoleGrant;
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, Tls};
 use crate::proxy::{self, ProxyError};
 use crate::random_base32;
 use crate::runlog::{self, RunHeader, RunLog, RunLogError, RunSecrets};
@@ -65,8 +65,8 @@ pub async fn run<S: CredentialSource>(
     assert!(!command.is_empty(), "run needs a command");
     let started = Instant::now();
     let spin = options.chrome.is_some_and(StyleMode::is_styled);
-    let progress = format!("Connecting to `{}`…", options.database);
-    let mut spinner = Spinner::start(progress.clone(), spin);
+    let progress = format!("Cutting a temporary login for `{}`…", options.database);
+    let mut spinner = Spinner::start_key(progress.clone(), spin);
     let swept = source.sweep().await?;
     if !swept.failures.is_empty() {
         // A warning needs the line the spinner draws on.
@@ -74,7 +74,7 @@ pub async fn run<S: CredentialSource>(
         for err in swept.failures {
             let _ = writeln!(io::stderr(), "dbvalet: {err}");
         }
-        spinner = Spinner::start(progress, spin);
+        spinner = Spinner::start_key(progress, spin);
     }
     // Install signal handlers before minting so SIGINT, SIGTERM or SIGHUP can't kill
     // dbvalet while CREATE ROLE is in flight and release the ledger lock early.
@@ -89,7 +89,8 @@ pub async fn run<S: CredentialSource>(
         MintOutcome::Created(lease) => lease,
         MintOutcome::Interrupted(signal) => return Ok(WaitOutcome::SignalledBeforeSpawn(signal)),
     };
-    let login = lease.login().user().to_owned();
+    let run_id = lease.run_id().to_owned();
+    let allow_plaintext = matches!(upstream.tls(), Tls::Plaintext);
     let finished = match signals.poll_pending().await {
         Some(signal) => {
             drop(spinner);
@@ -100,13 +101,24 @@ pub async fn run<S: CredentialSource>(
     let released = lease.release().await;
     if let Err(err) = &released {
         let _ = writeln!(io::stderr(), "dbvalet: {err}");
+        let recovery =
+            ui::format_drop_recovery(allow_plaintext, options.chrome.unwrap_or(StyleMode::Plain));
+        let _ = write!(io::stderr(), "{recovery}");
     }
     // Only a drop this release made, after the child was seen to exit, earns the receipt.
-    if let (Some(mode), Ok(Released::Dropped), Ok((WaitOutcome::Exited(_), sql_log))) =
+    if let (Some(mode), Ok(Released::Dropped), Ok((WaitOutcome::Exited(status), sql_log))) =
         (options.chrome, &released, &finished)
     {
         let queries = sql_log.as_ref().map(RunLog::statements_written);
-        let receipt = ui::format_run_receipt(&login, queries, started.elapsed(), mode);
+        let (_, columns) = console::Term::stderr().size();
+        let receipt = ui::format_run_receipt(
+            &run_id,
+            *status,
+            queries,
+            started.elapsed(),
+            usize::from(columns),
+            mode,
+        );
         let _ = write!(io::stderr(), "{receipt}");
     }
     finished.map(|(outcome, _)| outcome)
@@ -176,7 +188,9 @@ async fn run_child(
             ttl: LEASE_AHEAD.min(options.max_ttl),
             max_ttl: options.max_ttl,
         };
-        let _ = write!(io::stderr(), "{}", ui::format_run_start(&frame, mode));
+        let (_, columns) = console::Term::stderr().size();
+        let start = ui::format_run_start(&frame, usize::from(columns), mode);
+        let _ = write!(io::stderr(), "{start}");
     }
     let finished = spawn_and_wait(signals, command, login.user(), &token, port, &database).await;
     if let Ok(WaitOutcome::TimedOut(signal)) = finished {

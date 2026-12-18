@@ -7,9 +7,21 @@ use dbvalet::ui::{self, StyleMode};
 
 fn main() -> anyhow::Result<ExitCode> {
     let raw_color = ui::pre_parse_color_choice(std::env::args_os());
-    let matches = Cli::command()
-        .color(ui::clap_color_choice(raw_color))
-        .get_matches();
+    let help_mode = ui::help_mode(raw_color);
+    let mut command = Cli::command().color(ui::clap_color_choice(raw_color));
+    if let Some(header) = ui::format_help_header(help_mode) {
+        command = command.before_help(header);
+    }
+    let matches = match command.try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => {
+            if let Some(help) = ui::wrapped_terminal_help(&err, help_mode) {
+                let _ = write!(io::stdout(), "{help}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            err.exit();
+        }
+    };
     let cli = Cli::from_arg_matches(&matches)?;
     let stderr_mode = StyleMode::for_stderr(cli.color);
 

@@ -7,8 +7,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    DBVALET, SUPERUSER_URL, printed, project_with_reader, run_in, superuser_count, superuser_sql,
-    sweeping, sweeping_alone, text,
+    DBVALET, SUPERUSER_URL, gc_command, ledger_entry, printed, project_with_reader, run_in,
+    superuser_count, superuser_sql, sweeping, sweeping_alone, text,
 };
 
 /// How long a run on a terminal may take before the test kills it and fails.
@@ -190,24 +190,17 @@ fn on_a_terminal_the_frame_and_receipt_go_to_stderr_around_the_childs_output() {
     assert!(!shown.contains('\x1b'), "terminal: {shown:?}");
     let (before, rest) = shown.split_once("child-start\r\n").unwrap();
     let (during, after) = rest.split_once("child-end\r\n").unwrap();
+    // A terminal without a size reads as 79 columns, too narrow for the proxy and the ttl.
     assert!(
-        before.starts_with("╭ dbvalet  e2e-chrome-plain · reader (read-only) · 127.0.0.1:"),
-        "terminal: {shown:?}"
-    );
-    assert!(
-        before.ends_with(" · ttl 15m (max 8h)\r\n"),
+        before.ends_with("╭ dbvalet  e2e-chrome-plain · reader · read-only default · 8h max\r\n"),
         "terminal: {shown:?}"
     );
     assert_eq!(without_expiry_warning(during), "");
     assert!(
-        after.starts_with("╰ dbvalet  dropped dbvalet_"),
+        after.starts_with("╰ dbvalet  Login dropped · 1 query · "),
         "terminal: {shown:?}"
     );
-    assert!(after.contains(" · 1 query · "), "terminal: {shown:?}");
-    assert!(
-        after.contains("  (dbvalet log --last)"),
-        "terminal: {shown:?}"
-    );
+    assert!(after.contains("\r\n  dbvalet log "), "terminal: {shown:?}");
 }
 
 #[test]
@@ -230,7 +223,7 @@ fn on_a_terminal_a_styled_run_draws_nothing_while_the_child_runs() {
     assert!(before.contains('\x1b'), "terminal: {shown:?}");
     assert!(before.contains("dbvalet"), "terminal: {shown:?}");
     assert_eq!(without_expiry_warning(during), "");
-    assert!(after.contains("dropped"), "terminal: {shown:?}");
+    assert!(after.contains("Login dropped"), "terminal: {shown:?}");
 }
 
 #[test]
@@ -262,7 +255,10 @@ fn on_a_terminal_color_never_gives_a_plain_frame_and_receipt() {
         shown.starts_with("╭ dbvalet  e2e-chrome-never"),
         "terminal: {shown:?}"
     );
-    assert!(shown.contains("╰ dbvalet  dropped"), "terminal: {shown:?}");
+    assert!(
+        shown.contains("╰ dbvalet  Login dropped"),
+        "terminal: {shown:?}"
+    );
 }
 
 #[test]
@@ -288,10 +284,10 @@ fn on_a_terminal_a_run_without_a_sql_log_leaves_the_count_out_of_the_receipt() {
 
     let shown = &run.terminal;
     assert!(run.status.success(), "terminal: {shown}");
-    let (_, receipt) = shown.split_once("╰ dbvalet  dropped dbvalet_").unwrap();
+    let (_, receipt) = shown.split_once("╰ dbvalet  Login dropped").unwrap();
     assert!(!receipt.contains("quer"), "terminal: {shown:?}");
     assert!(
-        receipt.contains("  (dbvalet log --last)"),
+        receipt.contains("\r\n  dbvalet log "),
         "terminal: {shown:?}"
     );
 }
@@ -367,6 +363,10 @@ fn quiet_on_a_terminal_still_prints_a_failed_drop_and_no_receipt() {
         )),
         "terminal: {shown:?}"
     );
+    assert!(
+        shown.contains("run `dbvalet gc --allow-plaintext` to retry the cleanup"),
+        "terminal: {shown:?}"
+    );
     assert!(!shown.contains('╭'), "terminal: {shown:?}");
     assert!(!shown.contains('╰'), "terminal: {shown:?}");
 }
@@ -407,6 +407,10 @@ fn on_a_terminal_a_failed_drop_gets_the_frame_and_its_error_but_no_receipt() {
         shown.contains(&format!(
             "dbvalet: couldn't drop the temporary login `{login}`"
         )),
+        "terminal: {shown:?}"
+    );
+    assert!(
+        shown.contains("dbvalet: run `dbvalet gc --allow-plaintext` to retry the cleanup"),
         "terminal: {shown:?}"
     );
     assert!(!shown.contains('╰'), "terminal: {shown:?}");
@@ -496,7 +500,72 @@ fn on_a_terminal_a_run_that_reached_max_ttl_gets_its_notice_and_no_receipt() {
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
-fn log_last_after_a_terminal_run_opens_that_run_with_the_receipts_query_count() {
+fn quiet_a_login_max_ttl_couldnt_drop_gets_one_retry_command_that_works_once_unblocked() {
+    // The undroppable login stays past its VALID UNTIL, so no other test's sweep may run.
+    let _alone = sweeping_alone();
+    // 20 lease minutes of 400 ms: max_ttl ends the child's query 8 s after the start.
+    let dir = project_with_reader_and_max_ttl("e2e-chrome-max-ttl-fail", 20);
+    superuser_sql("DROP DATABASE IF EXISTS e2e_chrome_owned_max_ttl;");
+
+    // The login owns a database, so max_ttl's DROP ROLE fails while the child still runs.
+    let run = run_on_terminal(
+        &dir,
+        &[
+            "run",
+            "--quiet",
+            "--allow-plaintext",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "echo login=$PGUSER; psql '{SUPERUSER_URL}' -qAtX \
+                 -c \"CREATE DATABASE e2e_chrome_owned_max_ttl OWNER \\\"$PGUSER\\\"\"; \
+                 psql -AtX -c 'SELECT pg_sleep(60)'; exit 7"
+            ),
+        ],
+        &[("DBVALET_TEST_MINUTE_MS", "400")],
+    );
+    let stdout = text(&run.stdout);
+    let login = printed(&stdout, "login");
+    let logins_left = superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login);
+    let ledger = ledger_entry(&dir, "e2e-chrome-max-ttl-fail", login);
+    let recorded_before_gc = ledger.exists();
+    superuser_sql("DROP DATABASE e2e_chrome_owned_max_ttl;");
+    let gc = gc_command(&dir).output().unwrap();
+    let logins_after_gc =
+        superuser_count("SELECT count(*) FROM pg_roles WHERE rolname = $1", login);
+
+    let shown = &run.terminal;
+    assert_eq!(run.status.code(), Some(7), "terminal: {shown}");
+    assert_eq!(logins_left, 1);
+    assert!(
+        shown.contains("dbvalet: `e2e-chrome-max-ttl-fail` reached its max_ttl of 20 minutes"),
+        "terminal: {shown:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "dbvalet: couldn't drop the temporary login `{login}`"
+        )),
+        "terminal: {shown:?}"
+    );
+    assert_eq!(
+        shown
+            .matches("dbvalet: run `dbvalet gc --allow-plaintext` to retry the cleanup")
+            .count(),
+        1,
+        "terminal: {shown:?}"
+    );
+    assert!(!shown.contains('╭'), "terminal: {shown:?}");
+    assert!(!shown.contains('╰'), "terminal: {shown:?}");
+    assert!(gc.status.success(), "gc stderr: {}", text(&gc.stderr));
+    assert_eq!(logins_after_gc, 0);
+    assert!(recorded_before_gc, "failed teardown lost its ledger entry");
+    assert!(!ledger.exists());
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn the_receipt_opens_the_same_run_after_a_newer_run_becomes_last() {
     let dir = project_with_reader("e2e-chrome-log-last");
 
     let _sweeping = sweeping();
@@ -515,20 +584,35 @@ fn log_last_after_a_terminal_run_opens_that_run_with_the_receipts_query_count() 
         ],
         &[("NO_COLOR", "1")],
     );
-    let last = Command::new(DBVALET)
-        .current_dir(&dir)
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .args(["log", "--last", "--json"])
-        .output()
-        .unwrap();
-
+    let log = |id: &str| -> serde_json::Value {
+        let output = Command::new(DBVALET)
+            .current_dir(&dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .args(["log", id, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "log: {}", text(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
     let shown = &run.terminal;
     assert!(run.status.success(), "terminal: {shown}");
-    let (_, receipt) = shown.split_once("╰ dbvalet  dropped dbvalet_").unwrap();
-    let (run_id, receipt) = receipt.split_once(' ').unwrap();
-    assert!(receipt.starts_with("· 2 queries · "), "terminal: {shown:?}");
-    let last: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+    let (_, receipt) = shown.split_once("╰ dbvalet  Login dropped · ").unwrap();
+    assert!(receipt.starts_with("2 queries · "), "terminal: {shown:?}");
+    let (_, run_id) = receipt.split_once("\r\n  dbvalet log ").unwrap();
+    let (run_id, _) = run_id.split_once("\r\n").unwrap();
+    let last = log("--last");
     assert_eq!(last["run_id"], run_id);
     assert_eq!(last["queries"], 2);
     assert_eq!(last["statements"][1]["sql"], "SELECT 2");
+
+    let newer = run_on_terminal(
+        &dir,
+        &["run", "--allow-plaintext", "--", "true"],
+        &[("NO_COLOR", "1")],
+    );
+    assert!(newer.status.success(), "terminal: {}", newer.terminal);
+    let newest = log("--last");
+    assert_ne!(newest["run_id"], run_id);
+    assert_eq!(newest["queries"], 0);
+    assert_eq!(log(run_id), last);
 }
