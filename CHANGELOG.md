@@ -2,6 +2,21 @@
 
 Release notes for each dbvalet version. The release workflow copies a version's section into its GitHub release.
 
+## v0.3.0
+
+### What's new in v0.3.0
+
+- **A new look in the terminal.** `dbvalet setup` and `dbvalet --help` show the brass key from dbvalet's website. When a run is slow to start, a small key takes shape until dbvalet hands the terminal to your command. `--color never` or `NO_COLOR` turns colour and the key animation off.
+- **A shorter start line.** `dbvalet run` opens with the database, the role, its default transaction mode and the maximum access time. A wide terminal also shows the proxy address and the rolling password lifetime (`ttl`).
+- **A receipt replaces the end line.** Once dbvalet has dropped the login, the receipt shows how long the run took, how many queries it logged (with SQL logging on) and the exact `dbvalet log <run-id>` command for this run. That command still opens this run after a newer one starts. If the command failed, the receipt also shows its exit code or signal.
+- **Narrow windows.** Help, `status`, `log` and `setup` fit a 32-column terminal. In a narrow window, `status` and `log` put each entry's full login name or run ID on its own line. Help wraps its usage line only on a terminal, so piped help and error messages are unchanged.
+- **Shorter `dbvalet doctor` checks.** Checks are shorter, and a failed check's suggested fix goes on its own line underneath.
+- **A highlighted run log.** On a colour terminal, `dbvalet log <run-id>` highlights statement types and dims timestamps. It streams the file instead of reading it all into memory.
+
+### Fixes
+
+- **A retry command when a login can't be dropped.** If dbvalet can't drop the temporary login when the command exits or when the run reaches its `max_ttl`, it prints the error and the command that retries the cleanup. That's `dbvalet gc`, or `dbvalet gc --allow-plaintext` for a local plaintext run. It prints this even with `--quiet`. Before, it printed only the error.
+
 ## v0.2.0
 
 ### What's new in v0.2.0
