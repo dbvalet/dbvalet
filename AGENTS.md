@@ -26,10 +26,10 @@ An open-source Rust CLI (Apache-2.0) that runs an AI coding agent or any command
 
 ## Models and review
 
-- Implementers: Claude Opus 5.5 (`claude-opus-5-5`, effort high) or Gemini 4 Neon (`gemini-4-neon`, high).
-- Reviewer: GPT Sol 6.2 (`gpt-6.2-sol`, reasoning xhigh). It also implements when neither implementer is available.
+- Implementers: Claude Opus 5.6 (`claude-opus-5-6`, effort high) or Gemini 4 Neon (`gemini-4-neon`, high).
+- Reviewer: GPT Astra 6.3 (`gpt-6.3-astra`, reasoning high). It also implements when neither implementer is available.
 - Research: Grok 4.7.
-- The reviewer is never the model that wrote the change. A change GPT Sol wrote is reviewed by a fresh Claude Opus 5.5 session, which says so.
+- The reviewer is never the model that wrote the change. A change GPT Astra wrote is reviewed by a fresh Claude Opus 5.6 session, which says so.
 - One review and one re-check per change; anything left becomes a follow-up issue.
 
 ## Workflow
