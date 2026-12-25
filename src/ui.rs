@@ -2463,12 +2463,12 @@ mod tests {
     }
 
     #[test]
-    fn both_init_summaries_say_that_tables_another_role_creates_need_their_own_grant() {
+    fn the_styled_init_summary_gives_the_same_access_information_as_the_plain_one() {
         let alias: DatabaseAlias = "app".parse().unwrap();
         let schemas = ["public".to_owned()];
         let report = InitReport {
-            database: "app".to_owned(),
-            unreadable_tables: vec![],
+            database: "shop".to_owned(),
+            unreadable_tables: vec![("public".to_owned(), 2)],
         };
         let outcome = InitConfigOutcome::Created(Path::new("/work/dbvalet.toml"));
         let elapsed = Duration::from_millis(5);
@@ -2491,10 +2491,29 @@ mod tests {
             elapsed,
             StyleMode::Styled,
         );
+        let styled = console::strip_ansi_codes(&styled);
 
-        let caveat =
+        let readable = "dbvalet_reader can read the tables in `public` of database `shop`.";
+        assert!(plain.contains(readable), "{plain}");
+        assert!(styled.contains(readable), "{styled}");
+
+        let unreadable =
+            "2 existing tables in `public` stay unreadable because another role owns them";
+        assert!(plain.contains(unreadable), "{plain}");
+        assert!(styled.contains(unreadable), "{styled}");
+
+        let owner_grant = "their owner must GRANT SELECT on them TO dbvalet_reader.";
+        assert!(plain.contains(owner_grant), "{plain}");
+        assert!(styled.contains(owner_grant), "{styled}");
+
+        let admins_later_tables =
+            "Tables that `app_admin` creates later in `public` will be readable too.";
+        assert!(plain.contains(admins_later_tables), "{plain}");
+        assert!(styled.contains(admins_later_tables), "{styled}");
+
+        let other_roles_later_tables =
             "Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.";
-        assert!(plain.contains(caveat), "{plain}");
-        assert!(styled.contains(caveat), "{styled}");
+        assert!(plain.contains(other_roles_later_tables), "{plain}");
+        assert!(styled.contains(other_roles_later_tables), "{styled}");
     }
 }

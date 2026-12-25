@@ -376,7 +376,10 @@ async fn grant_reader(
         ))
         .map_err(prompt_failed)?;
     }
-    Ok(())
+    cliclack::log::info(
+        "Tables another role creates later need their own GRANT SELECT ... TO dbvalet_reader",
+    )
+    .map_err(prompt_failed)
 }
 
 /// Creates `dbvalet.toml`, or appends this alias's entry to the nearest one after a yes. A file
