@@ -57,6 +57,8 @@ $ dbvalet setup app
 │
 ◆  dbvalet_reader can read the tables in public of database `app`
 │
+●  Tables another role creates later need their own GRANT SELECT ... TO dbvalet_reader
+│
 ◆  Created /home/dev/shop/dbvalet.toml
 │
 └  Checking `app`

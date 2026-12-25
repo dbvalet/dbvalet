@@ -253,6 +253,31 @@ fn setup_on_a_fresh_database_stores_the_login_grants_both_schemas_and_creates_db
 
 #[test]
 #[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
+fn setup_says_that_tables_another_role_creates_later_need_their_own_grant() {
+    let name = "e2e_setup_caveat";
+    let dir = admin_with_two_schemas(name);
+
+    let run = answer_setup(
+        &dir,
+        &[name],
+        &[
+            ("Admin connection string", url(name).as_bytes()),
+            ("Schemas dbvalet_reader may read", UP_SPACE_ENTER),
+        ],
+    );
+
+    assert_eq!(run.status.code(), Some(0), "terminal: {}", run.terminal);
+    assert!(
+        run.terminal.contains(
+            "Tables another role creates later need their own GRANT SELECT ... TO dbvalet_reader"
+        ),
+        "terminal: {}",
+        run.terminal
+    );
+}
+
+#[test]
+#[ignore = "e2e: needs PostgreSQL on localhost:5432 and a keychain"]
 fn running_setup_again_and_reusing_the_stored_login_changes_nothing() {
     let name = "e2e_setup_reuse";
     let dir = admin_with_two_schemas(name);

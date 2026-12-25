@@ -595,6 +595,10 @@ pub fn format_init(
         out,
         "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  Tables that `{admin_user}` creates later in {schema_list} will be readable too."
     );
+    let _ = writeln!(
+        out,
+        "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader."
+    );
     match config_outcome {
         InitConfigOutcome::Created(path) => {
             let _ = writeln!(
@@ -2456,5 +2460,60 @@ mod tests {
              too. Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.\n\
              \nCreated /work/p\\u{9}j/dbvalet.toml with a `reader` role.\n"
         );
+    }
+
+    #[test]
+    fn the_styled_init_summary_gives_the_same_access_information_as_the_plain_one() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let schemas = ["public".to_owned()];
+        let report = InitReport {
+            database: "shop".to_owned(),
+            unreadable_tables: vec![("public".to_owned(), 2)],
+        };
+        let outcome = InitConfigOutcome::Created(Path::new("/work/dbvalet.toml"));
+        let elapsed = Duration::from_millis(5);
+
+        let plain = format_init(
+            &alias,
+            "app_admin",
+            &schemas,
+            &report,
+            &outcome,
+            elapsed,
+            StyleMode::Plain,
+        );
+        let styled = format_init(
+            &alias,
+            "app_admin",
+            &schemas,
+            &report,
+            &outcome,
+            elapsed,
+            StyleMode::Styled,
+        );
+        let styled = console::strip_ansi_codes(&styled);
+
+        let readable = "dbvalet_reader can read the tables in `public` of database `shop`.";
+        assert!(plain.contains(readable), "{plain}");
+        assert!(styled.contains(readable), "{styled}");
+
+        let unreadable =
+            "2 existing tables in `public` stay unreadable because another role owns them";
+        assert!(plain.contains(unreadable), "{plain}");
+        assert!(styled.contains(unreadable), "{styled}");
+
+        let owner_grant = "their owner must GRANT SELECT on them TO dbvalet_reader.";
+        assert!(plain.contains(owner_grant), "{plain}");
+        assert!(styled.contains(owner_grant), "{styled}");
+
+        let admins_later_tables =
+            "Tables that `app_admin` creates later in `public` will be readable too.";
+        assert!(plain.contains(admins_later_tables), "{plain}");
+        assert!(styled.contains(admins_later_tables), "{styled}");
+
+        let other_roles_later_tables =
+            "Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.";
+        assert!(plain.contains(other_roles_later_tables), "{plain}");
+        assert!(styled.contains(other_roles_later_tables), "{styled}");
     }
 }
