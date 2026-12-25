@@ -595,6 +595,10 @@ pub fn format_init(
         out,
         "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  Tables that `{admin_user}` creates later in {schema_list} will be readable too."
     );
+    let _ = writeln!(
+        out,
+        "{MUTED}│{MUTED:#}  {MUTED}·{MUTED:#}  Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader."
+    );
     match config_outcome {
         InitConfigOutcome::Created(path) => {
             let _ = writeln!(
@@ -2456,5 +2460,41 @@ mod tests {
              too. Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.\n\
              \nCreated /work/p\\u{9}j/dbvalet.toml with a `reader` role.\n"
         );
+    }
+
+    #[test]
+    fn both_init_summaries_say_that_tables_another_role_creates_need_their_own_grant() {
+        let alias: DatabaseAlias = "app".parse().unwrap();
+        let schemas = ["public".to_owned()];
+        let report = InitReport {
+            database: "app".to_owned(),
+            unreadable_tables: vec![],
+        };
+        let outcome = InitConfigOutcome::Created(Path::new("/work/dbvalet.toml"));
+        let elapsed = Duration::from_millis(5);
+
+        let plain = format_init(
+            &alias,
+            "app_admin",
+            &schemas,
+            &report,
+            &outcome,
+            elapsed,
+            StyleMode::Plain,
+        );
+        let styled = format_init(
+            &alias,
+            "app_admin",
+            &schemas,
+            &report,
+            &outcome,
+            elapsed,
+            StyleMode::Styled,
+        );
+
+        let caveat =
+            "Tables another role creates need their own GRANT SELECT ... TO dbvalet_reader.";
+        assert!(plain.contains(caveat), "{plain}");
+        assert!(styled.contains(caveat), "{styled}");
     }
 }
