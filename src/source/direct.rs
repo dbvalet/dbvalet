@@ -1164,6 +1164,8 @@ fn describe_sql_error(err: &tokio_postgres::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -1174,6 +1176,87 @@ mod tests {
             sql_ident("odd\\name\nwith\x1b[2J\"q\u{202E}"),
             r#"U&"odd\\name\000Awith\001B[2J""q\202E""#
         );
+    }
+
+    /// Names PostgreSQL accepts, thick with the characters that quoting and escaping treat
+    /// specially. A name can't hold a NUL.
+    fn any_name() -> impl Strategy<Value = String> {
+        let special = prop::sample::select(vec![
+            '"', '\\', '\'', '+', 'U', '&', 'u', '{', '}', '0', ' ', '\n', '\r', '\t', '\x1b',
+            '\u{85}', '\u{202E}', '\u{2028}',
+        ]);
+        let character = prop_oneof![special, any::<char>().prop_filter("NUL", |ch| *ch != '\0')];
+        prop::collection::vec(character, 1..32).prop_map(String::from_iter)
+    }
+
+    /// The name PostgreSQL reads from a quoted identifier, by the lexical rules in its manual
+    /// (section 4.1.1), or `None` if the text isn't exactly one identifier.
+    fn name_postgresql_reads(sql: &str) -> Option<String> {
+        let (unicode_escapes, quoted) = match sql.strip_prefix("U&") {
+            Some(quoted) => (true, quoted),
+            None => (false, sql),
+        };
+        let mut rest = quoted.strip_prefix('"')?.strip_suffix('"')?;
+        let mut name = String::new();
+        while let Some(ch) = rest.chars().next() {
+            rest = &rest[ch.len_utf8()..];
+            if ch == '"' {
+                rest = rest.strip_prefix('"')?;
+            } else if ch == '\\' && unicode_escapes {
+                if let Some(after) = rest.strip_prefix('\\') {
+                    rest = after;
+                } else {
+                    let (digits, after) = match rest.strip_prefix('+') {
+                        Some(long) => long.split_at_checked(6)?,
+                        None => rest.split_at_checked(4)?,
+                    };
+                    name.push(char::from_u32(u32::from_str_radix(digits, 16).ok()?)?);
+                    rest = after;
+                    continue;
+                }
+            }
+            name.push(ch);
+        }
+        Some(name)
+    }
+
+    /// The name a person reads from a label: `\\` is a backslash, `\u{…}` a character.
+    fn name_a_person_reads(label: &str) -> Option<String> {
+        let mut name = String::new();
+        let mut rest = label;
+        while let Some((before, escape)) = rest.split_once('\\') {
+            name.push_str(before);
+            if let Some(after) = escape.strip_prefix('\\') {
+                name.push('\\');
+                rest = after;
+            } else {
+                let (digits, after) = escape.strip_prefix("u{")?.split_once('}')?;
+                name.push(char::from_u32(u32::from_str_radix(digits, 16).ok()?)?);
+                rest = after;
+            }
+        }
+        name.push_str(rest);
+        Some(name)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn postgresql_reads_the_exact_name_from_printed_sql(name in any_name()) {
+            prop_assert_eq!(name_postgresql_reads(&sql_ident(&name)), Some(name));
+        }
+
+        #[test]
+        fn a_person_reads_the_exact_name_from_its_label(name in any_name()) {
+            prop_assert_eq!(name_a_person_reads(&name_label(&name)), Some(name));
+        }
+
+        #[test]
+        fn a_printed_name_never_holds_a_control_character(name in any_name()) {
+            prop_assert!(!sql_ident(&name).contains(char::is_control));
+            prop_assert!(!name_label(&name).contains(char::is_control));
+        }
     }
 
     fn alias() -> DatabaseAlias {
