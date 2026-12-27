@@ -62,6 +62,7 @@ process-wrap = { version = "11.0.0", default-features = false, features = ["toki
 
 [dev-dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["term"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 # The profile that 'dist' will build with
 [profile.dist]
