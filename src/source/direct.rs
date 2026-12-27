@@ -1178,19 +1178,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn line_separators_and_direction_changes_in_a_name_are_printed_as_escapes() {
+        let name = "a\u{2028}b\u{2029}c\u{2066}d";
+        assert_eq!(sql_ident(name), r#"U&"a\2028b\2029c\2066d""#);
+        assert_eq!(name_label(name), r"a\u{2028}b\u{2029}c\u{2066}d");
+    }
+
     /// Names PostgreSQL accepts, thick with the characters that quoting and escaping treat
-    /// specially. A name can't hold a NUL.
+    /// specially. A name can't hold a NUL, and PostgreSQL cuts one longer than 63 bytes.
     fn any_name() -> impl Strategy<Value = String> {
         let special = prop::sample::select(vec![
             '"', '\\', '\'', '+', 'U', '&', 'u', '{', '}', '0', ' ', '\n', '\r', '\t', '\x1b',
-            '\u{85}', '\u{202E}', '\u{2028}',
+            '\u{85}', '\u{202E}', '\u{2028}', '\u{2029}', '\u{2066}',
         ]);
         let character = prop_oneof![special, any::<char>().prop_filter("NUL", |ch| *ch != '\0')];
-        prop::collection::vec(character, 1..32).prop_map(String::from_iter)
+        prop::collection::vec(character, 1..=63).prop_map(|characters| {
+            let mut name = String::from_iter(characters);
+            name.truncate(name.floor_char_boundary(63));
+            name
+        })
     }
 
-    /// The name PostgreSQL reads from a quoted identifier, by the lexical rules in its manual
-    /// (section 4.1.1), or `None` if the text isn't exactly one identifier.
+    /// The name PostgreSQL reads from an identifier in either form [`sql_ident`] prints, `"…"`
+    /// or `U&"…"` with `\XXXX` escapes, by the lexical rules in its manual (section 4.1.1).
+    /// `None` for anything else.
     fn name_postgresql_reads(sql: &str) -> Option<String> {
         let (unicode_escapes, quoted) = match sql.strip_prefix("U&") {
             Some(quoted) => (true, quoted),
@@ -1206,10 +1218,10 @@ mod tests {
                 if let Some(after) = rest.strip_prefix('\\') {
                     rest = after;
                 } else {
-                    let (digits, after) = match rest.strip_prefix('+') {
-                        Some(long) => long.split_at_checked(6)?,
-                        None => rest.split_at_checked(4)?,
-                    };
+                    let (digits, after) = rest.split_at_checked(4)?;
+                    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+                        return None;
+                    }
                     name.push(char::from_u32(u32::from_str_radix(digits, 16).ok()?)?);
                     rest = after;
                     continue;
@@ -1217,7 +1229,16 @@ mod tests {
             }
             name.push(ch);
         }
-        Some(name)
+        (!name.is_empty() && !name.contains('\0')).then_some(name)
+    }
+
+    #[test]
+    fn sql_postgresql_would_refuse_reads_as_no_name() {
+        assert_eq!(name_postgresql_reads(r#""""#), None);
+        assert_eq!(name_postgresql_reads(r#""a"b""#), None);
+        assert_eq!(name_postgresql_reads(r#"U&"\0000""#), None);
+        assert_eq!(name_postgresql_reads(r#"U&"\+085""#), None);
+        assert_eq!(name_postgresql_reads(r#"U&"\++00085""#), None);
     }
 
     /// The name a person reads from a label: `\\` is a backslash, `\u{…}` a character.
@@ -1248,7 +1269,7 @@ mod tests {
         }
 
         #[test]
-        fn a_person_reads_the_exact_name_from_its_label(name in any_name()) {
+        fn a_label_reads_back_to_the_exact_name(name in any_name()) {
             prop_assert_eq!(name_a_person_reads(&name_label(&name)), Some(name));
         }
 
